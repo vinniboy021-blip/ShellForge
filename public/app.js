@@ -1,0 +1,1057 @@
+// app.js — Preact + htm (sem build step)
+// Globals: window.preact, window.preactHooks, window.htm, window.RevshellLib
+(() => {
+  'use strict';
+
+  const { h, render } = window.preact;
+  const { useState, useEffect, useRef, useCallback, useMemo } = window.preactHooks;
+  const html = window.htm.bind(h);
+  const lib = window.RevshellLib;
+
+  // ── Utilitários ────────────────────────────────────────────────────
+
+  function lsGet(key, fb) {
+    try { const v = localStorage.getItem(key); return v !== null ? JSON.parse(v) : fb; }
+    catch (_) { return fb; }
+  }
+  function lsSet(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (_) {} }
+
+  function useLS(key, init) {
+    const [v, setV] = useState(() => lsGet(key, init));
+    const set = useCallback(next => {
+      setV(prev => {
+        const val = typeof next === 'function' ? next(prev) : next;
+        lsSet(key, val);
+        return val;
+      });
+    }, [key]);
+    return [v, set];
+  }
+
+  async function apiGet(path) {
+    const r = await fetch(path);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'erro');
+    return j;
+  }
+
+  async function apiPost(path, body) {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'erro');
+    return j;
+  }
+
+  async function copyClip(text) {
+    try { await navigator.clipboard.writeText(text); }
+    catch (_) {
+      const ta = Object.assign(document.createElement('textarea'), { value: text });
+      document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    }
+  }
+
+  function triggerDl(name, blobContent, type) {
+    const blob = new Blob([blobContent], { type: type || 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = Object.assign(document.createElement('a'), { href: url, download: name });
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
+
+  // ── Toast (singleton) ──────────────────────────────────────────────
+
+  let _toast = () => {};
+  const toast = msg => _toast(msg);
+
+  function Toast() {
+    const [{ msg, vis }, setState] = useState({ msg: '', vis: false });
+    const t = useRef(null);
+    _toast = useCallback(m => {
+      setState({ msg: m, vis: true });
+      clearTimeout(t.current);
+      t.current = setTimeout(() => setState(s => ({ ...s, vis: false })), 1600);
+    }, []);
+    return html`<div class=${'toast' + (vis ? ' show' : '')}>${msg}</div>`;
+  }
+
+  async function copy(text) { await copyClip(text); toast('copiado para a area de transferencia'); }
+  function dl(name, content) { triggerDl(name, content); toast(`baixando ${name}`); }
+
+  // ── Chips ──────────────────────────────────────────────────────────
+
+  const Chips = ({ values, active, onPick }) => html`
+    <div class="chips">
+      <span class=${'chip' + (active === null ? ' active' : '')} onClick=${() => onPick(null)}>todos</span>
+      ${values.map(v => html`
+        <span key=${v} class=${'chip' + (active === v ? ' active' : '')}
+          data-value=${v} onClick=${() => onPick(v)}>${v}</span>`)}
+    </div>`;
+
+  // ── TitleBar ───────────────────────────────────────────────────────
+
+  const TitleBar = ({ theme, onChange }) => html`
+    <div class="titlebar">
+      <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+      <span class="title">root@kali: ~/shellforge</span>
+      <select class="theme-select" title="Tema" value=${theme}
+        onChange=${e => onChange(e.target.value)}>
+        <option value="dark">terminal (escuro)</option>
+        <option value="light">claro</option>
+        <option value="contrast">alto contraste</option>
+      </select>
+    </div>`;
+
+  // ── ParamsPanel ────────────────────────────────────────────────────
+
+  function ParamsPanel({ ip, port, shell, encoding, shells, setIp, setPort, setShell, setEncoding, targets, setTargets }) {
+    const [tName, setTName] = useState('');
+    const [tIdx, setTIdx] = useState('');
+    const ipOk = lib.isValidIp(ip);
+    const portOk = lib.isValidPort(port);
+
+    async function detectIp() {
+      try {
+        const { ips } = await apiGet('/api/ips');
+        if (ips && ips.length) { setIp(ips[0].address); toast(`IP: ${ips[0].address}`); }
+        else toast('nenhum IP de rede encontrado');
+      } catch (_) { toast('falha ao detectar IP'); }
+    }
+
+    function saveTarget() {
+      const name = tName.trim();
+      if (!name) { toast('informe um nome para o alvo'); return; }
+      setTargets(prev => {
+        const list = [...prev];
+        const idx = list.findIndex(x => x.name === name);
+        const t = { name, ip, port, shell };
+        if (idx >= 0) list[idx] = t; else list.push(t);
+        setTIdx(String(list.findIndex(x => x.name === name)));
+        return list;
+      });
+      toast(`"${name}" salvo`);
+    }
+
+    function loadTarget(idx) {
+      setTIdx(idx);
+      if (!idx) return;
+      const t = targets[+idx];
+      if (!t) return;
+      setIp(t.ip); setPort(t.port); if (t.shell) setShell(t.shell);
+      setTName(t.name);
+    }
+
+    function delTarget() {
+      if (!tIdx) return;
+      const t = targets[+tIdx];
+      setTargets(prev => { const l = [...prev]; l.splice(+tIdx, 1); return l; });
+      setTIdx('');
+      if (t) toast(`"${t.name}" removido`);
+    }
+
+    return html`
+      <div class="panel">
+        <h2>1. Parametros</h2>
+        <div class="grid">
+          <div>
+            <label>IP (LHOST)</label>
+            <input type="text" value=${ip} placeholder="10.10.10.10" autocomplete="off"
+              class=${ipOk ? '' : 'invalid'} onInput=${e => setIp(e.target.value)} />
+            <div class="field-error">${ipOk ? '' : 'IP/host invalido'}</div>
+          </div>
+          <div>
+            <label>Porta (LPORT)</label>
+            <input type="text" value=${port} placeholder="4444" autocomplete="off"
+              class=${portOk ? '' : 'invalid'} onInput=${e => setPort(e.target.value)} />
+            <div class="field-error">${portOk ? '' : 'porta deve ser 1-65535'}</div>
+          </div>
+          <div>
+            <label>Shell</label>
+            <select value=${shell} onChange=${e => setShell(e.target.value)}>
+              ${shells.map(s => html`<option key=${s} value=${s}>${s}</option>`)}
+            </select>
+          </div>
+          <div>
+            <label>Codificar saida</label>
+            <select value=${encoding} onChange=${e => setEncoding(e.target.value)}>
+              <option value="none">nenhuma</option>
+              <option value="base64">base64</option>
+              <option value="base64url-ps">base64 (PowerShell -EncodedCommand)</option>
+              <option value="url">URL-encode</option>
+            </select>
+          </div>
+        </div>
+        <div class="grid" style="margin-top:10px">
+          <div>
+            <label> </label>
+            <button class="copy-btn" onClick=${detectIp}>detectar IP local</button>
+          </div>
+          <div>
+            <label>Salvar alvo como</label>
+            <div style="display:flex;gap:6px">
+              <input type="text" value=${tName} placeholder="nome do alvo" autocomplete="off"
+                onInput=${e => setTName(e.target.value)} />
+              <button class="copy-btn" onClick=${saveTarget}>salvar</button>
+            </div>
+          </div>
+          <div>
+            <label>Alvos salvos</label>
+            <div style="display:flex;gap:6px">
+              <select value=${tIdx} onChange=${e => loadTarget(e.target.value)}>
+                <option value="">— nenhum —</option>
+                ${targets.map((t, i) => html`
+                  <option key=${t.name} value=${String(i)}>${t.name} (${t.ip}:${t.port})</option>`)}
+              </select>
+              <button class="copy-btn" title="Remover alvo" onClick=${delTarget}>x</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // ── FilterPanel ────────────────────────────────────────────────────
+
+  function FilterPanel({ data, search, setSearch, activeOs, setOs, activeType, setType, onlyFavs, setFavs, count }) {
+    const osTags = useMemo(() => {
+      const s = new Set();
+      data.reverseShellCommands.forEach(e => lib.osTagsOf(e.meta || []).forEach(t => s.add(t)));
+      return [...s].sort();
+    }, [data]);
+
+    return html`
+      <div class="panel">
+        <h2>2. Filtrar payloads</h2>
+        <div class="search-row">
+          <input type="text" id="search-input" value=${search}
+            placeholder="Buscar por nome ou comando (ex: nc, python, powershell) — tecla '/' foca aqui"
+            onInput=${e => setSearch(e.target.value)} />
+          <span class="count-pill">${count} payload(s)</span>
+        </div>
+        <div>
+          <label>Sistema</label>
+          <${Chips} values=${osTags} active=${activeOs} onPick=${setOs} />
+        </div>
+        <div>
+          <label>Categoria</label>
+          <${Chips} values=${lib.KNOWN_TYPES} active=${activeType} onPick=${setType} />
+        </div>
+        <div>
+          <label> </label>
+          <div class="chips">
+            <span class=${'chip' + (onlyFavs ? ' active' : '')}
+              onClick=${() => setFavs(!onlyFavs)}>★ somente favoritos</span>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // ── PayloadRow ─────────────────────────────────────────────────────
+
+  function PayloadRow({ entry, ip, port, shell, encoding, isFav, onFavToggle, listenerCommands, onGoListener }) {
+    const filled = useMemo(() => {
+      const raw = lib.fillPlaceholders(entry.command, { ip, port, shell });
+      return encoding && encoding !== 'none' ? lib.encodePayload(raw, encoding) : raw;
+    }, [entry.command, ip, port, shell, encoding]);
+
+    const [copied, setCopied] = useState(false);
+    const osTags = lib.osTagsOf(entry.meta || []);
+
+    function doCopy() {
+      copy(filled); setCopied(true);
+      setTimeout(() => setCopied(false), 1000);
+    }
+
+    function doDownload() {
+      const ext = lib.guessExtension(entry, filled);
+      dl(`${lib.slugify(entry.name)}.${ext}`, filled + '\n');
+    }
+
+    function goListener() {
+      onGoListener(lib.suggestListenerIndex(entry, listenerCommands));
+    }
+
+    return html`
+      <tr>
+        <td>
+          <span class=${'fav-star' + (isFav ? ' active' : '')} title="Favoritar"
+            onClick=${onFavToggle}>${isFav ? '★' : '☆'}</span>
+        </td>
+        <td>
+          <div>${entry.name}</div>
+          <div style="margin-top:4px">
+            ${osTags.map(t => html`<span key=${t} class="meta-tag">${t}</span>`)}
+          </div>
+        </td>
+        <td class="cmd-cell" title="Clique para copiar" onClick=${() => copy(filled)}>${filled}</td>
+        <td>
+          <button class=${'copy-btn' + (copied ? ' copied' : '')} onClick=${doCopy}>
+            ${copied ? 'ok' : 'copiar'}
+          </button>
+        </td>
+        <td><button class="copy-btn" onClick=${doDownload}>baixar</button></td>
+        <td>
+          <button class="copy-btn" title="Ir para listener recomendado" onClick=${goListener}>
+            listener
+          </button>
+        </td>
+      </tr>`;
+  }
+
+  // ── ListenerPanel ──────────────────────────────────────────────────
+
+  function ListenerPanel({ listenerCommands, ip, port, shell, selectedIdx, setSelectedIdx, panelRef }) {
+    const [name, cmd] = listenerCommands[selectedIdx] || ['listener', ''];
+    const filled = lib.fillPlaceholders(cmd, { ip, port, shell });
+
+    return html`
+      <div class="panel" id="listener-panel" ref=${panelRef}>
+        <h2>4. Listener (no atacante)</h2>
+        <div class="listener-row">
+          <div style="flex:1;min-width:220px">
+            <label>Comando de listener</label>
+            <select value=${selectedIdx} onChange=${e => setSelectedIdx(+e.target.value)}>
+              ${listenerCommands.map(([n], i) => html`<option key=${i} value=${i}>${n}</option>`)}
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap" style="max-height:90px">
+          <table><tbody>
+            <tr>
+              <td class="cmd-cell" style="width:100%">${filled}</td>
+              <td style="width:60px"><button class="copy-btn" onClick=${() => copy(filled)}>copiar</button></td>
+              <td style="width:60px">
+                <button class="copy-btn"
+                  onClick=${() => dl(`${lib.slugify(name)}-listener.sh`, filled + '\n')}>
+                  baixar
+                </button>
+              </td>
+            </tr>
+          </tbody></table>
+        </div>
+        <div class="hint">Execute este comando manualmente na sua maquina atacante antes de disparar o payload.</div>
+      </div>`;
+  }
+
+  // ── AutoListenerPanel ──────────────────────────────────────────────
+
+  function AutoListenerPanel({ defaultPort }) {
+    const [ltype, setLtype] = useState('nc');
+    const [lport, setLport] = useState(defaultPort);
+    const [running, setRunning] = useState(false);
+    const [output, setOutput] = useState('');
+    const [status, setStatus] = useState('');
+    const sseRef = useRef(null);
+    const outRef = useRef(null);
+
+    useEffect(() => { if (!running) setLport(defaultPort); }, [defaultPort]);
+
+    function appendLine(line) {
+      setOutput(o => o + line);
+      setTimeout(() => { if (outRef.current) outRef.current.scrollTop = outRef.current.scrollHeight; }, 10);
+    }
+
+    async function start() {
+      const p = parseInt(lport, 10);
+      if (!p || p < 1 || p > 65535) { toast('porta inválida'); return; }
+      setOutput(''); setStatus('iniciando...');
+      try {
+        const r = await apiPost('/api/listener/start', { port: p, type: ltype });
+        setRunning(true);
+        setStatus(`✔ listener ativo na porta ${r.port} (pid ${r.pid}) — aguardando conexão...`);
+        if (sseRef.current) sseRef.current.close();
+        const sse = new EventSource(`/api/listener/events/${p}`);
+        sseRef.current = sse;
+        sse.addEventListener('data', ev => {
+          try { appendLine(JSON.parse(ev.data).line); } catch (_) {}
+        });
+        const done = () => { setRunning(false); setStatus('■ listener encerrado'); sse.close(); sseRef.current = null; };
+        sse.addEventListener('close', done);
+        sse.addEventListener('error', done);
+      } catch (e) { setStatus(`✗ ${e.message}`); }
+    }
+
+    async function stop() {
+      const p = parseInt(lport, 10);
+      try { await apiPost('/api/listener/stop', { port: p }); } catch (_) {}
+      setRunning(false); setStatus('■ listener encerrado');
+      if (sseRef.current) { sseRef.current.close(); sseRef.current = null; }
+    }
+
+    return html`
+      <div class="panel">
+        <h2>5. Listener automático</h2>
+        <div class="hint" style="margin-bottom:10px">
+          Inicia nc/ncat/socat/pwncat localmente via servidor HTTP (apenas 127.0.0.1).
+        </div>
+        <div class="grid" style="margin-bottom:10px">
+          <div>
+            <label>Ferramenta</label>
+            <select value=${ltype} onChange=${e => setLtype(e.target.value)}>
+              <option value="nc">nc (netcat)</option>
+              <option value="ncat">ncat</option>
+              <option value="rlwrap">rlwrap + nc</option>
+              <option value="socat">socat (pty)</option>
+              <option value="pwncat">pwncat-cs</option>
+            </select>
+          </div>
+          <div>
+            <label>Porta</label>
+            <input type="text" value=${lport} autocomplete="off" style="width:100px"
+              onInput=${e => setLport(e.target.value)} />
+          </div>
+          <div style="display:flex;align-items:flex-end;gap:6px">
+            <button class="copy-btn" onClick=${start} disabled=${running}>▶ iniciar</button>
+            <button class="copy-btn" onClick=${stop} disabled=${!running}>■ parar</button>
+          </div>
+        </div>
+        <div class="hint" style="margin-bottom:6px">${status}</div>
+        ${running || output ? html`
+          <div class="table-wrap" style="max-height:200px;overflow-y:auto" ref=${outRef}>
+            <pre style="margin:0;padding:6px;font-size:.85em;white-space:pre-wrap;word-break:break-all">${output}</pre>
+          </div>` : null}
+      </div>`;
+  }
+
+  // ── MsfvenomPanel ──────────────────────────────────────────────────
+
+  const MSF_FORMATS = ['elf','exe','raw','c','python','powershell','bash','perl','ruby','php','asp','aspx','jar','macho'];
+
+  function MsfvenomPanel({ defaultIp, defaultPort }) {
+    const [payload, setPayload] = useState('linux/x86/shell_reverse_tcp');
+    const [lhost, setLhost] = useState(defaultIp);
+    const [lport, setLport] = useState(defaultPort);
+    const [fmt, setFmt] = useState('elf');
+    const [extras, setExtras] = useState('');
+    const [loading, setLoading] = useState(false);
+    const [status, setStatus] = useState('');
+    const [result, setResult] = useState(null);
+
+    useEffect(() => setLhost(defaultIp), [defaultIp]);
+    useEffect(() => setLport(defaultPort), [defaultPort]);
+
+    async function generate() {
+      setLoading(true); setResult(null); setStatus('⏳ gerando payload...');
+      try {
+        const r = await apiPost('/api/msfvenom', { payload, lhost, lport, format: fmt, extras });
+        setResult(r); setStatus(`✔ payload gerado (formato: ${fmt})`);
+      } catch (e) { setStatus(`✗ ${e.message}`); }
+      finally { setLoading(false); }
+    }
+
+    function doDownload() {
+      if (!result) return;
+      const name = `payload.${fmt}`;
+      if (result.base64) {
+        const bin = atob(result.base64);
+        const buf = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+        triggerDl(name, buf, 'application/octet-stream');
+        toast(`baixando ${name}`);
+      } else {
+        dl(name, result.output);
+      }
+    }
+
+    const outputText = result
+      ? (result.base64 ? `[payload binario ~${(result.base64.length * 0.75) | 0} bytes] Use "baixar arquivo".` : result.output)
+      : null;
+
+    return html`
+      <div class="panel">
+        <h2>6. msfvenom (geração real de payload)</h2>
+        <div class="hint" style="margin-bottom:10px">Chama msfvenom localmente via API. Requer Metasploit instalado.</div>
+        <div class="grid" style="margin-bottom:10px">
+          <div>
+            <label>Payload</label>
+            <input type="text" value=${payload} autocomplete="off"
+              placeholder="linux/x86/shell_reverse_tcp" onInput=${e => setPayload(e.target.value)} />
+          </div>
+          <div>
+            <label>LHOST</label>
+            <input type="text" value=${lhost} autocomplete="off" onInput=${e => setLhost(e.target.value)} />
+          </div>
+          <div>
+            <label>LPORT</label>
+            <input type="text" value=${lport} autocomplete="off" style="width:100px"
+              onInput=${e => setLport(e.target.value)} />
+          </div>
+          <div>
+            <label>Formato (-f)</label>
+            <select value=${fmt} onChange=${e => setFmt(e.target.value)}>
+              ${MSF_FORMATS.map(f => html`
+                <option key=${f} value=${f}>${f}${f === 'elf' ? ' (Linux)' : f === 'exe' ? ' (Windows)' : f === 'macho' ? ' (macOS)' : ''}</option>`)}
+            </select>
+          </div>
+          <div>
+            <label>Extras</label>
+            <input type="text" value=${extras} autocomplete="off" placeholder="EXITFUNC=thread"
+              onInput=${e => setExtras(e.target.value)} />
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+          <button class="copy-btn" onClick=${generate} disabled=${loading}>⚡ gerar payload</button>
+          ${result ? html`<button class="copy-btn" onClick=${doDownload}>baixar arquivo</button>` : null}
+          ${result && result.output ? html`<button class="copy-btn" onClick=${() => copy(result.output)}>copiar saida</button>` : null}
+        </div>
+        <div class="hint" style="margin-bottom:6px">${status}</div>
+        ${outputText ? html`
+          <div class="table-wrap" style="max-height:200px;overflow-y:auto">
+            <pre style="margin:0;padding:6px;font-size:.85em;white-space:pre-wrap;word-break:break-all">${outputText}</pre>
+          </div>` : null}
+      </div>`;
+  }
+
+  // ── MsfSessionsTab ─────────────────────────────────────────────────
+
+  function MsfSessionsTab() {
+    const [sessions, setSessions] = useState([]);
+    const [selId, setSelId] = useState(null);
+    const [selType, setSelType] = useState('shell');
+    const [output, setOutput] = useState('');
+    const [input, setInput] = useState('');
+    const outRef = useRef(null);
+    const pollRef = useRef(null);
+
+    async function refresh() {
+      try { const { sessions: s } = await apiGet('/api/msf/sessions'); setSessions(s); } catch (_) {}
+    }
+
+    useEffect(() => { refresh(); const t = setInterval(refresh, 5000); return () => clearInterval(t); }, []);
+
+    function openSession(id, type) {
+      setSelId(id); setSelType(type); setOutput('');
+      clearInterval(pollRef.current);
+      pollRef.current = setInterval(async () => {
+        try {
+          const { data } = await apiPost('/api/msf/session/read', { id });
+          if (data) {
+            setOutput(o => o + data);
+            setTimeout(() => { if (outRef.current) outRef.current.scrollTop = outRef.current.scrollHeight; }, 10);
+          }
+        } catch (_) {}
+      }, 600);
+    }
+
+    function closeSession() {
+      setSelId(null); setOutput(''); clearInterval(pollRef.current);
+    }
+
+    async function stopSession(id) {
+      try { await apiPost('/api/msf/session/stop', { id }); } catch (_) {}
+      await refresh();
+    }
+
+    async function sendCmd() {
+      if (!input || !selId) return;
+      const data = input + '\n'; setInput('');
+      try { await apiPost('/api/msf/session/write', { id: selId, data }); }
+      catch (e) { toast(`✗ ${e.message}`); }
+    }
+
+    useEffect(() => () => clearInterval(pollRef.current), []);
+
+    return html`
+      <div>
+        <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+          <button class="copy-btn" onClick=${refresh}>↺ atualizar</button>
+        </div>
+        <div class="table-wrap" style="max-height:180px">
+          <table>
+            <thead><tr>
+              <th style="width:40px">ID</th><th style="width:100px">Tipo</th>
+              <th>Host remoto</th><th>Info</th>
+              <th style="width:60px"></th><th style="width:60px"></th>
+            </tr></thead>
+            <tbody>
+              ${sessions.length === 0
+                ? html`<tr><td colspan="6" style="opacity:.5">nenhuma sessão ativa</td></tr>`
+                : sessions.map(s => html`
+                  <tr key=${s.id}>
+                    <td>${s.id}</td>
+                    <td><span class="meta-tag">${s.type || '?'}</span></td>
+                    <td>${s.tunnel_peer || s.target_host || '?'}</td>
+                    <td style="font-size:.8em;opacity:.7">${s.info || ''}</td>
+                    <td><button class="copy-btn" onClick=${() => openSession(s.id, s.type)}>abrir</button></td>
+                    <td><button class="copy-btn" style="color:var(--danger)"
+                      onClick=${() => stopSession(s.id)}>×</button></td>
+                  </tr>`)}
+            </tbody>
+          </table>
+        </div>
+        ${selId ? html`
+          <div style="margin-top:10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+              <strong style="font-size:.9em">Sessão #${selId} (${selType})</strong>
+              <button class="copy-btn" onClick=${closeSession}>fechar</button>
+            </div>
+            <div class="table-wrap" style="max-height:220px;overflow-y:auto" ref=${outRef}>
+              <pre style="margin:0;padding:6px;font-size:.82em;white-space:pre-wrap;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:4px">${output}</pre>
+            </div>
+            <div style="display:flex;gap:6px;margin-top:6px">
+              <input type="text" value=${input} style="flex:1" autocomplete="off"
+                placeholder="comando... (Enter para enviar)"
+                onInput=${e => setInput(e.target.value)}
+                onKeyDown=${e => { if (e.key === 'Enter') sendCmd(); }} />
+              <button class="copy-btn" onClick=${sendCmd}>enviar</button>
+            </div>
+          </div>` : null}
+      </div>`;
+  }
+
+  // ── MsfConsoleTab ──────────────────────────────────────────────────
+
+  function MsfConsoleTab() {
+    const [consoles, setConsoles] = useState([]);
+    const [selId, setSelId] = useState('');
+    const [output, setOutput] = useState('');
+    const [prompt, setPrompt] = useState('');
+    const [input, setInput] = useState('');
+    const pollRef = useRef(null);
+    const outRef = useRef(null);
+
+    function startPoll(id) {
+      clearInterval(pollRef.current);
+      pollRef.current = setInterval(async () => {
+        try {
+          const r = await apiPost('/api/msf/console/read', { id });
+          if (r.data) {
+            setOutput(o => o + r.data);
+            setTimeout(() => { if (outRef.current) outRef.current.scrollTop = outRef.current.scrollHeight; }, 10);
+          }
+          setPrompt(r.prompt || '');
+        } catch (_) {}
+      }, 500);
+    }
+
+    async function newConsole() {
+      try {
+        const { id } = await apiPost('/api/msf/console/create', {});
+        setConsoles(prev => [...prev, id]);
+        setSelId(id); setOutput('');
+        startPoll(id);
+        toast(`console #${id} criado`);
+      } catch (e) { toast(`✗ ${e.message}`); }
+    }
+
+    async function destroyConsole() {
+      if (!selId) return;
+      try { await apiPost('/api/msf/console/destroy', { id: selId }); } catch (_) {}
+      clearInterval(pollRef.current);
+      setConsoles(prev => {
+        const l = prev.filter(c => c !== selId);
+        setSelId(l[0] || '');
+        return l;
+      });
+      setOutput('');
+    }
+
+    function switchConsole(id) {
+      setSelId(id); setOutput('');
+      clearInterval(pollRef.current);
+      if (id) startPoll(id);
+    }
+
+    async function send() {
+      if (!input || !selId) return;
+      const data = input + '\n'; setInput('');
+      try { await apiPost('/api/msf/console/write', { id: selId, data }); }
+      catch (e) { toast(`✗ ${e.message}`); }
+    }
+
+    useEffect(() => () => clearInterval(pollRef.current), []);
+
+    return html`
+      <div>
+        <div style="display:flex;gap:6px;margin-bottom:6px">
+          <button class="copy-btn" onClick=${newConsole}>+ novo console</button>
+          <select style="flex:1" value=${selId} onChange=${e => switchConsole(e.target.value)}>
+            <option value="">— nenhum —</option>
+            ${consoles.map(id => html`<option key=${id} value=${id}>console #${id}</option>`)}
+          </select>
+          <button class="copy-btn" onClick=${destroyConsole}>destruir</button>
+        </div>
+        <div class="table-wrap" style="max-height:220px;overflow-y:auto" ref=${outRef}>
+          <pre style="margin:0;padding:6px;font-size:.82em;white-space:pre-wrap;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:4px">${output}</pre>
+        </div>
+        <div class="hint" style="margin:4px 0">${prompt}</div>
+        <div style="display:flex;gap:6px;margin-top:4px">
+          <input type="text" value=${input} style="flex:1" autocomplete="off"
+            placeholder="comando msfconsole... (Enter para enviar)"
+            onInput=${e => setInput(e.target.value)}
+            onKeyDown=${e => { if (e.key === 'Enter') send(); }} />
+          <button class="copy-btn" onClick=${send}>enviar</button>
+        </div>
+      </div>`;
+  }
+
+  // ── MsfModulesTab ──────────────────────────────────────────────────
+
+  function MsfModulesTab() {
+    const [mtype, setMtype] = useState('exploit');
+    const [mname, setMname] = useState('');
+    const [status, setStatus] = useState('');
+    const [searchResults, setSearchResults] = useState(null);
+    const [options, setOptions] = useState(null);
+    const [optVals, setOptVals] = useState({});
+
+    async function search() {
+      if (!mname.trim()) return;
+      setStatus('buscando...'); setSearchResults(null);
+      try {
+        const { results } = await apiPost('/api/msf/module/search', { q: mname.trim() });
+        setSearchResults(results.slice(0, 50));
+        setStatus(`${results.length} módulo(s) encontrado(s)${results.length > 50 ? ' (mostrando 50)' : ''}`);
+      } catch (e) { setStatus(`✗ ${e.message}`); }
+    }
+
+    async function loadOpts() {
+      if (!mname.trim()) { toast('informe o módulo'); return; }
+      setStatus('carregando opções...'); setOptions(null);
+      try {
+        const { options: opts } = await apiPost('/api/msf/module/options', { type: mtype, name: mname.trim() });
+        setOptions(opts);
+        const vals = {};
+        if (opts) Object.entries(opts).forEach(([k, m]) => { vals[k] = m && m.default != null ? String(m.default) : ''; });
+        setOptVals(vals);
+        setStatus(`✔ ${Object.keys(opts || {}).length} opção(ões) — ajuste e clique em executar`);
+      } catch (e) { setStatus(`✗ ${e.message}`); }
+    }
+
+    async function run() {
+      if (!mname.trim()) { toast('informe o módulo'); return; }
+      const opts = {};
+      Object.entries(optVals).forEach(([k, v]) => { if (v.trim()) opts[k] = v.trim(); });
+      setStatus(`executando ${mtype}/${mname}...`);
+      try {
+        const r = await apiPost('/api/msf/module/run', { type: mtype, name: mname.trim(), options: opts });
+        setStatus(`✔ job #${r.jobId || '?'} iniciado`);
+      } catch (e) { setStatus(`✗ ${e.message}`); }
+    }
+
+    function pickModule(m) {
+      setMtype(m.type || 'auxiliary');
+      setMname(m.fullname || m.name || '');
+      setSearchResults(null); setOptions(null); setStatus('');
+    }
+
+    return html`
+      <div>
+        <div class="grid" style="margin-bottom:8px">
+          <div>
+            <label>Tipo</label>
+            <select value=${mtype} onChange=${e => setMtype(e.target.value)}>
+              ${['exploit','auxiliary','post','payload'].map(t =>
+                html`<option key=${t} value=${t}>${t}</option>`)}
+            </select>
+          </div>
+          <div>
+            <label>Módulo</label>
+            <input type="text" value=${mname} autocomplete="off"
+              placeholder="ex: multi/handler"
+              onInput=${e => setMname(e.target.value)}
+              onKeyDown=${e => { if (e.key === 'Enter') search(); }} />
+          </div>
+          <div style="display:flex;align-items:flex-end;gap:6px">
+            <button class="copy-btn" onClick=${loadOpts}>opções</button>
+            <button class="copy-btn" onClick=${search}>buscar</button>
+          </div>
+        </div>
+        ${searchResults ? html`
+          <div class="table-wrap" style="max-height:120px;overflow-y:auto;margin-bottom:8px">
+            <table><tbody>
+              ${searchResults.map((m, i) => html`
+                <tr key=${i}>
+                  <td style="font-size:.8em"><span class="meta-tag">${m.type || '?'}</span></td>
+                  <td style="font-size:.8em">${m.fullname || m.name || ''}</td>
+                  <td style="font-size:.75em;opacity:.7">${(m.description || '').slice(0, 60)}</td>
+                  <td><button class="copy-btn" style="font-size:.8em" onClick=${() => pickModule(m)}>usar</button></td>
+                </tr>`)}
+            </tbody></table>
+          </div>` : null}
+        ${options ? html`
+          <div style="margin-bottom:8px">
+            <div class="hint" style="margin-bottom:4px">Opções:</div>
+            <div class="grid">
+              ${Object.entries(options).map(([k, m]) => html`
+                <div key=${k}>
+                  <label>${k}${m && m.required ? ' *' : ''}</label>
+                  <input type="text" value=${optVals[k] || ''} autocomplete="off"
+                    placeholder=${m && m.desc ? String(m.desc).slice(0, 60) : ''}
+                    onInput=${e => setOptVals(v => ({ ...v, [k]: e.target.value }))} />
+                </div>`)}
+            </div>
+          </div>
+          <button class="copy-btn" onClick=${run}>▶ executar</button>` : null}
+        <div class="hint" style="margin-top:6px">${status}</div>
+      </div>`;
+  }
+
+  // ── MsfJobsTab ─────────────────────────────────────────────────────
+
+  function MsfJobsTab() {
+    const [jobs, setJobs] = useState([]);
+
+    async function refresh() {
+      try { const { jobs: j } = await apiGet('/api/msf/jobs'); setJobs(j); } catch (_) {}
+    }
+
+    async function stopJob(id) {
+      try { await apiPost('/api/msf/job/stop', { id }); } catch (_) {}
+      await refresh();
+    }
+
+    useEffect(() => { refresh(); const t = setInterval(refresh, 5000); return () => clearInterval(t); }, []);
+
+    return html`
+      <div>
+        <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+          <button class="copy-btn" onClick=${refresh}>↺ atualizar</button>
+        </div>
+        <div class="table-wrap" style="max-height:180px">
+          <table>
+            <thead><tr><th>ID</th><th>Nome</th><th style="width:60px"></th></tr></thead>
+            <tbody>
+              ${jobs.length === 0
+                ? html`<tr><td colspan="3" style="opacity:.5">nenhum job ativo</td></tr>`
+                : jobs.map(j => html`
+                  <tr key=${j.id}>
+                    <td>${j.id}</td>
+                    <td style="font-size:.9em">${j.name}</td>
+                    <td><button class="copy-btn" style="color:var(--danger)"
+                      onClick=${() => stopJob(j.id)}>×</button></td>
+                  </tr>`)}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  // ── MsfRpcPanel ────────────────────────────────────────────────────
+
+  const MSF_TABS = ['sessions', 'console', 'modules', 'jobs'];
+  const MSF_TAB_LABEL = { sessions: 'Sessões', console: 'Console MSF', modules: 'Módulos', jobs: 'Jobs' };
+  const MSF_TAB_CMP = { sessions: MsfSessionsTab, console: MsfConsoleTab, modules: MsfModulesTab, jobs: MsfJobsTab };
+
+  function MsfRpcPanel() {
+    const [host, setHost] = useState('127.0.0.1');
+    const [port, setPort] = useState('55553');
+    const [user, setUser] = useState('msf');
+    const [pass, setPass] = useState('');
+    const [ssl, setSsl] = useState(false);
+    const [connected, setConnected] = useState(false);
+    const [connInfo, setConnInfo] = useState('');
+    const [activeTab, setActiveTab] = useState('sessions');
+
+    async function connect() {
+      setConnInfo('conectando...');
+      try {
+        const r = await apiPost('/api/msf/connect', { host, port: +port, user, pass, ssl });
+        setConnected(true);
+        setConnInfo(`✔ Metasploit ${r.version || ''} — API ${r.api || ''}`);
+      } catch (e) { setConnInfo(`✗ ${e.message}`); }
+    }
+
+    async function disconnect() {
+      try { await apiPost('/api/msf/disconnect', {}); } catch (_) {}
+      setConnected(false); setConnInfo('■ desconectado');
+    }
+
+    const ActiveTab = MSF_TAB_CMP[activeTab];
+
+    return html`
+      <div class="panel">
+        <h2>7. Metasploit RPC</h2>
+        <div class="hint" style="margin-bottom:10px">
+          Conecta ao msfrpcd local ou remoto.
+          Inicie com: <code>msfrpcd -P senha -S false</code> (sem SSL) ou <code>msfrpcd -P senha</code> (SSL).
+        </div>
+        <div class="grid" style="margin-bottom:10px">
+          <div><label>Host msfrpcd</label>
+            <input type="text" value=${host} autocomplete="off" onInput=${e => setHost(e.target.value)} /></div>
+          <div><label>Porta</label>
+            <input type="text" value=${port} autocomplete="off" style="width:90px"
+              onInput=${e => setPort(e.target.value)} /></div>
+          <div><label>Usuário</label>
+            <input type="text" value=${user} autocomplete="off" onInput=${e => setUser(e.target.value)} /></div>
+          <div><label>Senha</label>
+            <input type="password" value=${pass} onInput=${e => setPass(e.target.value)} /></div>
+          <div style="display:flex;align-items:flex-end;gap:6px">
+            <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input type="checkbox" checked=${ssl} onChange=${e => setSsl(e.target.checked)} /> SSL
+            </label>
+            <button class="copy-btn" onClick=${connect} disabled=${connected}>conectar</button>
+            <button class="copy-btn" onClick=${disconnect} disabled=${!connected}>desconectar</button>
+          </div>
+        </div>
+        <div class="hint" style="margin-bottom:10px">${connInfo}</div>
+        ${connected ? html`
+          <div>
+            <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+              ${MSF_TABS.map(tab => html`
+                <button key=${tab}
+                  class=${'copy-btn msfrpc-tab-btn' + (activeTab === tab ? ' active' : '')}
+                  onClick=${() => setActiveTab(tab)}>${MSF_TAB_LABEL[tab]}</button>`)}
+            </div>
+            <${ActiveTab} />
+          </div>` : null}
+      </div>`;
+  }
+
+  // ── App (raiz) ─────────────────────────────────────────────────────
+
+  function App() {
+    const [ip, setIp]       = useLS('shellforge.lastParams.ip', '10.10.10.10');
+    const [port, setPort]   = useLS('shellforge.lastParams.port', '4444');
+    const [shell, setShell] = useLS('shellforge.lastParams.shell', 'sh');
+    const [encoding, setEnc]= useLS('shellforge.lastParams.encoding', 'none');
+    const [theme, setTheme] = useLS('shellforge.theme', 'dark');
+    const [favArr, setFavArr] = useLS('shellforge.favorites', []);
+    const [targets, setTargets] = useLS('shellforge.targets', []);
+
+    const favorites = useMemo(() => new Set(favArr), [favArr]);
+    function toggleFav(name) {
+      setFavArr(prev => {
+        const s = new Set(prev);
+        if (s.has(name)) s.delete(name); else s.add(name);
+        return [...s];
+      });
+    }
+
+    const [data, setData] = useState(null);
+    const [search, setSearch] = useState('');
+    const [activeOs, setOs] = useState(null);
+    const [activeType, setType] = useState(null);
+    const [onlyFavs, setFavs] = useState(false);
+    const [listenerIdx, setListenerIdx] = useState(0);
+    const listenerRef = useRef(null);
+
+    // tema
+    useEffect(() => {
+      if (theme && theme !== 'dark') document.documentElement.setAttribute('data-theme', theme);
+      else document.documentElement.removeAttribute('data-theme');
+    }, [theme]);
+
+    // carregar dados
+    useEffect(() => { fetch('/api/data').then(r => r.json()).then(setData); }, []);
+
+    // atalhos de teclado
+    useEffect(() => {
+      function onKey(ev) {
+        const tag = (ev.target && ev.target.tagName || '').toUpperCase();
+        const typing = tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+        if (ev.key === '/' && !typing) {
+          ev.preventDefault();
+          const el = document.getElementById('search-input');
+          if (el) el.focus();
+        }
+        if (ev.key === 'Escape' && document.activeElement && document.activeElement.id === 'search-input') {
+          setSearch(''); document.activeElement.blur();
+        }
+        if (ev.key === 'Enter' && document.activeElement && document.activeElement.id === 'search-input') {
+          const cell = document.querySelector('#payload-tbody tr .cmd-cell');
+          if (cell) copy(cell.textContent);
+        }
+      }
+      document.addEventListener('keydown', onKey);
+      return () => document.removeEventListener('keydown', onKey);
+    }, []);
+
+    function goToListener(idx) {
+      setListenerIdx(idx);
+      if (listenerRef.current) {
+        listenerRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        listenerRef.current.classList.add('flash');
+        setTimeout(() => listenerRef.current && listenerRef.current.classList.remove('flash'), 900);
+      }
+    }
+
+    if (!data) return html`<div class="terminal"><div class="body"><div class="hint">carregando...</div></div></div>`;
+
+    const filtered = data.reverseShellCommands.filter(e => {
+      const osTags = lib.osTagsOf(e.meta || []);
+      const typeTag = lib.typeTagOf(e.meta || []);
+      if (activeOs && !osTags.includes(activeOs)) return false;
+      if (activeType && typeTag !== activeType) return false;
+      if (onlyFavs && !favorites.has(e.name)) return false;
+      if (search) {
+        const q = search.toLowerCase();
+        if (!(e.name + ' ' + e.command).toLowerCase().includes(q)) return false;
+      }
+      return true;
+    });
+
+    return html`
+      <div class="terminal">
+        <${TitleBar} theme=${theme} onChange=${setTheme} />
+        <div class="body">
+          <pre class="banner">┌──────────────────────────────┐
+│         SHELLFORGE           │
+└──────────────────────────────┘</pre>
+          <div class="subtitle">Gerador interativo de reverse/bind shells</div>
+          <div class="prompt-line">root@shellforge:<span class="path">~</span>$ configurar parametros e gerar payload</div>
+
+          <${ParamsPanel}
+            ip=${ip} port=${port} shell=${shell} encoding=${encoding}
+            shells=${data.shells}
+            setIp=${setIp} setPort=${setPort} setShell=${setShell} setEncoding=${setEnc}
+            targets=${targets} setTargets=${setTargets} />
+
+          <${FilterPanel}
+            data=${data} search=${search} setSearch=${setSearch}
+            activeOs=${activeOs} setOs=${setOs}
+            activeType=${activeType} setType=${setType}
+            onlyFavs=${onlyFavs} setFavs=${setFavs}
+            count=${filtered.length} />
+
+          <div class="panel">
+            <h2>3. Payloads gerados</h2>
+            <div class="hint">
+              Clique em ★ para favoritar, em <span class="meta-tag">listener</span>
+              para ir ao listener recomendado. Enter na busca copia o primeiro resultado.
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th style="width:26px"></th>
+                    <th style="width:170px">Nome</th>
+                    <th>Comando</th>
+                    <th style="width:56px"></th>
+                    <th style="width:56px"></th>
+                    <th style="width:56px"></th>
+                  </tr>
+                </thead>
+                <tbody id="payload-tbody">
+                  ${filtered.map(entry => html`
+                    <${PayloadRow}
+                      key=${entry.name} entry=${entry}
+                      ip=${ip} port=${port} shell=${shell} encoding=${encoding}
+                      isFav=${favorites.has(entry.name)}
+                      onFavToggle=${() => toggleFav(entry.name)}
+                      listenerCommands=${data.listenerCommands}
+                      onGoListener=${goToListener} />`)}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <${ListenerPanel}
+            listenerCommands=${data.listenerCommands}
+            ip=${ip} port=${port} shell=${shell}
+            selectedIdx=${listenerIdx} setSelectedIdx=${setListenerIdx}
+            panelRef=${listenerRef} />
+
+          <${AutoListenerPanel} defaultPort=${port} />
+          <${MsfvenomPanel} defaultIp=${ip} defaultPort=${port} />
+          <${MsfRpcPanel} />
+        </div>
+      </div>
+      <${Toast} />`;
+  }
+
+  render(html`<${App} />`, document.getElementById('app-root'));
+})();
