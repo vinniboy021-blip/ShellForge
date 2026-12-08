@@ -153,10 +153,15 @@ function normalizeSession(raw, id) {
 // ─── Cliente RPC ──────────────────────────────────────────────────────────────
 
 class MsfRpc {
-  constructor({ host = '127.0.0.1', port = 55553, ssl = false } = {}) {
+  constructor({ host = '127.0.0.1', port = 55553, ssl = false, rejectUnauthorized } = {}) {
     this.host  = host;
     this.port  = port;
     this.ssl   = ssl;
+    // Por padrão aceita cert auto-assinado do msfrpcd apenas quando o host é local;
+    // para hosts remotos rejeita certificados inválidos a menos que explicitamente desabilitado.
+    this.rejectUnauthorized = rejectUnauthorized !== undefined
+      ? rejectUnauthorized
+      : !(host === '127.0.0.1' || host === 'localhost' || host === '::1');
     this.token = null;
   }
 
@@ -169,8 +174,7 @@ class MsfRpc {
         path:     '/api/',
         method:   'POST',
         headers:  { 'Content-Type': 'binary/message-pack', 'Content-Length': body.length },
-        // aceita certificados auto-assinados do msfrpcd
-        rejectUnauthorized: false
+        rejectUnauthorized: this.rejectUnauthorized
       };
       const req = proto.request(opts, (res) => {
         const chunks = [];

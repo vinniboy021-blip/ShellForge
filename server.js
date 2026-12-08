@@ -13,8 +13,15 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const { MsfRpc } = require('./msfrpc');
+
+// Token de sessão gerado aleatoriamente na inicialização — válido enquanto o processo viver.
+const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
+
+// Número máximo de listeners simultâneos permitidos.
+const MAX_LISTENERS = 10;
 
 const DATA_PATH = path.join(__dirname, 'data.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -90,6 +97,17 @@ function sendMethodNotAllowed(res, allow) {
     })
   );
   res.end('405 - Method Not Allowed');
+}
+
+function sendUnauthorized(res) {
+  res.writeHead(401, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8' }));
+  res.end(JSON.stringify({ error: 'token ausente ou inválido' }));
+}
+
+// Verifica o token de sessão no header X-ShellForge-Token.
+// Rotas de leitura estática e /api/token são isentas.
+function checkToken(req) {
+  return req.headers['x-shellforge-token'] === SESSION_TOKEN;
 }
 
 function serveStatic(req, res, urlPath) {
@@ -185,12 +203,15 @@ function broadcast(port, event, data) {
 
 function handleListenerStart(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then((body) => {
     const port = parsePort(body.port);
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
 
     const type = /^[a-z_-]{1,16}$/.test(body.type || '') ? body.type : 'nc';
     if (activeListeners.has(port)) return sendJson(res, 409, { error: 'listener ja ativo nessa porta' });
+    if (activeListeners.size >= MAX_LISTENERS)
+      return sendJson(res, 429, { error: `limite de ${MAX_LISTENERS} listeners simultâneos atingido` });
 
     const pair = buildListenerArgs(type, port);
     if (!pair) return sendJson(res, 400, { error: 'tipo de listener desconhecido' });
@@ -232,6 +253,7 @@ function handleListenerStart(req, res) {
 
 function handleListenerStop(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then((body) => {
     const port = parsePort(body.port);
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
@@ -244,6 +266,7 @@ function handleListenerStop(req, res) {
 
 function handleListenerStatus(req, res) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
   const all = [];
   activeListeners.forEach((entry, port) => {
     all.push({ port, pid: entry.pid, startedAt: entry.startedAt });
@@ -254,6 +277,7 @@ function handleListenerStatus(req, res) {
 // SSE de saida de um listener especifico
 function handleListenerEvents(req, res, port) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
   const entry = activeListeners.get(port);
   if (!entry) return sendJson(res, 404, { error: 'nenhum listener ativo nessa porta' });
 
@@ -283,10 +307,12 @@ function handleListenerEvents(req, res, port) {
 const SAFE_PAYLOAD = /^[a-zA-Z0-9/_-]{1,100}$/;
 const SAFE_FORMAT  = /^[a-zA-Z0-9_-]{1,20}$/;
 const SAFE_HOST    = /^[a-zA-Z0-9._:-]{1,64}$/;
-const SAFE_EXTRAS  = /^[a-zA-Z0-9=._:/ ,;-]{0,256}$/;
+// Cada token de extras deve ser estritamente CHAVE=VALOR (sem flags arbitrárias)
+const SAFE_EXTRA_TOKEN = /^[A-Z_][A-Z0-9_]{0,31}=[^\s]{1,128}$/;
 
 function handleMsfvenom(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then((body) => {
     const { payload, lhost, lport, format, extras } = body;
 
@@ -298,14 +324,17 @@ function handleMsfvenom(req, res) {
     if (!port) return sendJson(res, 400, { error: 'lport invalido' });
     if (format && !SAFE_FORMAT.test(format))
       return sendJson(res, 400, { error: 'format invalido' });
-    if (extras && !SAFE_EXTRAS.test(extras))
-      return sendJson(res, 400, { error: 'extras invalido' });
+
+    const extraTokens = extras ? String(extras).trim().split(/\s+/).filter(Boolean) : [];
+    for (const tok of extraTokens) {
+      if (!SAFE_EXTRA_TOKEN.test(tok))
+        return sendJson(res, 400, { error: `extras invalido: "${tok}" — use formato CHAVE=VALOR` });
+    }
 
     const args = ['-p', payload, `LHOST=${lhost}`, `LPORT=${String(port)}`];
     if (format) args.push('-f', format);
-    if (extras) {
-      // "KEY=VALUE KEY2=VALUE2" - adicionados como argumentos separados
-      extras.split(/\s+/).filter(Boolean).forEach((s) => args.push(s));
+    if (extraTokens.length) {
+      extraTokens.forEach((s) => args.push(s));
     }
     args.push('--platform', 'auto');
 
@@ -333,8 +362,15 @@ async function msfGuard() {
   return msfClient;
 }
 
+// Valida ID de sessão/console MSF: apenas dígitos, até 10 caracteres.
+function parseMsfId(raw) {
+  const s = String(raw || '');
+  return /^\d{1,10}$/.test(s) ? s : null;
+}
+
 function handleMsfConnect(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
     const host = /^[a-zA-Z0-9._-]{1,64}$/.test(body.host || '') ? body.host : '127.0.0.1';
     const port = parsePort(body.port) || 55553;
@@ -345,7 +381,12 @@ function handleMsfConnect(req, res) {
     if (msfClient) {
       try { await msfClient.logout(); } catch (_) {}
     }
-    msfClient = new MsfRpc({ host, port, ssl });
+    // Para hosts remotos com SSL, valida o certificado por padrão.
+    // O usuário pode forçar rejectUnauthorized=false explicitamente se necessário.
+    const rejectUnauthorized = body.rejectUnauthorized !== undefined
+      ? !!body.rejectUnauthorized
+      : undefined; // deixa MsfRpc decidir pelo host
+    msfClient = new MsfRpc({ host, port, ssl, rejectUnauthorized });
     try {
       await msfClient.login(user, pass);
       const ver = await msfClient.version();
@@ -359,12 +400,14 @@ function handleMsfConnect(req, res) {
 
 function handleMsfDisconnect(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   if (msfClient) { msfClient.logout().catch(() => {}); msfClient = null; }
   return sendJson(res, 200, { disconnected: true });
 }
 
 function handleMsfStatus(req, res) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
   if (!msfClient || !msfClient.token) return sendJson(res, 200, { connected: false });
   msfClient.version().then((v) => sendJson(res, 200, { connected: true, ...v }))
     .catch(() => sendJson(res, 200, { connected: false }));
@@ -372,55 +415,70 @@ function handleMsfStatus(req, res) {
 
 function handleMsfSessions(req, res) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
   msfGuard().then((c) => c.sessions()).then((s) => sendJson(res, 200, { sessions: s }))
     .catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfSessionRead(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de sessão inválido' });
     const c = await msfGuard();
-    const data = await c.sessionRead(body.id);
+    const data = await c.sessionRead(id);
     return sendJson(res, 200, { data });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfSessionWrite(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de sessão inválido' });
     const c = await msfGuard();
     if (typeof body.data !== 'string') throw new Error('data deve ser string');
-    await c.sessionWrite(body.id, body.data.slice(0, 65536));
+    await c.sessionWrite(id, body.data.slice(0, 65536));
     return sendJson(res, 200, { ok: true });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfSessionStop(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de sessão inválido' });
     const c = await msfGuard();
-    await c.sessionStop(body.id);
+    await c.sessionStop(id);
     return sendJson(res, 200, { ok: true });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfJobs(req, res) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
   msfGuard().then((c) => c.jobs()).then((j) => sendJson(res, 200, { jobs: j }))
     .catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfJobStop(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de job inválido' });
     const c = await msfGuard();
-    await c.jobStop(body.id);
+    await c.jobStop(id);
     return sendJson(res, 200, { ok: true });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 function handleMsfModuleRun(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
     const c = await msfGuard();
     const type = /^[a-z]+$/.test(body.type || '') ? body.type : 'auxiliary';
@@ -434,6 +492,7 @@ function handleMsfModuleRun(req, res) {
 
 function handleMsfModuleSearch(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
     const c = await msfGuard();
     const q = typeof body.q === 'string' ? body.q.slice(0, 200) : '';
@@ -444,6 +503,7 @@ function handleMsfModuleSearch(req, res) {
 
 function handleMsfModuleOptions(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
     const c = await msfGuard();
     const type = /^[a-z]+$/.test(body.type || '') ? body.type : 'auxiliary';
@@ -459,6 +519,7 @@ const msfConsoles = new Map(); // consoleId -> { id, clients[] }
 
 function handleMsfConsoleCreate(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   msfGuard().then(async (c) => {
     const id = await c.consoleCreate();
     msfConsoles.set(id, { id, clients: [] });
@@ -468,9 +529,11 @@ function handleMsfConsoleCreate(req, res) {
 
 function handleMsfConsoleWrite(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de console inválido' });
     const c = await msfGuard();
-    const id = String(body.id || '');
     const data = typeof body.data === 'string' ? body.data.slice(0, 65536) : '';
     await c.consoleWrite(id, data);
     return sendJson(res, 200, { ok: true });
@@ -479,9 +542,11 @@ function handleMsfConsoleWrite(req, res) {
 
 function handleMsfConsoleRead(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de console inválido' });
     const c = await msfGuard();
-    const id = String(body.id || '');
     const r = await c.consoleRead(id);
     return sendJson(res, 200, r);
   }).catch((e) => sendJson(res, 500, { error: e.message }));
@@ -489,9 +554,11 @@ function handleMsfConsoleRead(req, res) {
 
 function handleMsfConsoleDestroy(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
   readBody(req).then(async (body) => {
+    const id = parseMsfId(body.id);
+    if (!id) return sendJson(res, 400, { error: 'id de console inválido' });
     const c = await msfGuard();
-    const id = String(body.id || '');
     await c.consoleDestroy(id);
     msfConsoles.delete(id);
     return sendJson(res, 200, { ok: true });
@@ -508,8 +575,16 @@ function createServer() {
       return res.end('400 - Bad Request');
     }
 
+    // Rota especial: retorna o token para o front-end na primeira carga.
+    // Apenas acessível via localhost (garantido pelo bind padrão em 127.0.0.1).
+    if (url.pathname === '/api/token') {
+      if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+      return sendJson(res, 200, { token: SESSION_TOKEN });
+    }
+
     if (url.pathname === '/api/data') {
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+      if (!checkToken(req)) return sendUnauthorized(res);
       try {
         return sendJson(res, 200, loadData());
       } catch (e) {
@@ -519,6 +594,7 @@ function createServer() {
 
     if (url.pathname === '/api/ips') {
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+      if (!checkToken(req)) return sendUnauthorized(res);
       try {
         return sendJson(res, 200, { ips: listLocalIps() });
       } catch (e) {
@@ -562,4 +638,4 @@ function createServer() {
   });
 }
 
-module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort };
+module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN };

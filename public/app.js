@@ -28,17 +28,30 @@
     return [v, set];
   }
 
+  // Token de sessão obtido do servidor na inicialização.
+  let _sessionToken = null;
+
+  async function ensureToken() {
+    if (_sessionToken) return _sessionToken;
+    const r = await fetch('/api/token');
+    const j = await r.json();
+    _sessionToken = j.token;
+    return _sessionToken;
+  }
+
   async function apiGet(path) {
-    const r = await fetch(path);
+    const token = await ensureToken();
+    const r = await fetch(path, { headers: { 'X-ShellForge-Token': token } });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'erro');
     return j;
   }
 
   async function apiPost(path, body) {
+    const token = await ensureToken();
     const r = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
       body: JSON.stringify(body)
     });
     const j = await r.json();

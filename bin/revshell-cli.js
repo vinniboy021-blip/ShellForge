@@ -4,7 +4,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createServer, listLocalIps } = require('../server.js');
+const { createServer, listLocalIps, SESSION_TOKEN } = require('../server.js');
 const { spawn } = require('child_process');
 
 function pidFilePath(port) {
@@ -227,6 +227,7 @@ function runForeground(opts) {
 
     console.log('\n\x1b[32m ShellForge \x1b[0m — gerador interativo de shells (CTF/pentest)\n');
     console.log(`  Interface web : \x1b[36m${localUrl}\x1b[0m`);
+    console.log(`  Token sessão  : \x1b[33m${SESSION_TOKEN}\x1b[0m  (gerado aleatoriamente; reiniciar gera um novo)`);
 
     if (opts.exposed) {
       console.log(
