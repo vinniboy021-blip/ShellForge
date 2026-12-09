@@ -113,6 +113,20 @@ body {
   font-size: 13px;
 }
 
+.server-badge {
+  font-size: 11px;
+  font-family: var(--mono);
+  margin-right: 10px;
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+.server-badge.online  { color: #27c93f; background: rgba(39,201,63,.12); }
+.server-badge.offline { color: #ff5f56; background: rgba(255,95,86,.12); animation: blink 1.2s step-start infinite; }
+
+@keyframes blink { 50% { opacity: .3; } }
+
 .body {
   padding: 18px 22px 26px;
   background: var(--bg-panel);

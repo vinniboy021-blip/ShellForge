@@ -15,6 +15,13 @@
   },
   "license": "MIT",
   "private": true,
+  "files": [
+    "bin",
+    "public",
+    "server.js",
+    "msfrpc.js",
+    "data.json"
+  ],
   "engines": {
     "node": ">=18"
   },

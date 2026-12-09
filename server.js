@@ -23,6 +23,16 @@ const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
 // Número máximo de listeners simultâneos permitidos.
 const MAX_LISTENERS = 10;
 
+// Tempo (ms) sem atividade para encerrar um listener automaticamente (30 min).
+const LISTENER_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
+// Tempo (ms) de inatividade para destruir um console MSF (1 hora).
+const CONSOLE_IDLE_MS = 60 * 60 * 1000;
+
+// Rate limit: máx requisições por janela de tempo por IP.
+const RATE_MAX = 200;
+const RATE_WINDOW_MS = 10000;
+
 const DATA_PATH = path.join(__dirname, 'data.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -35,9 +45,27 @@ const MIME = {
   '.ico': 'image/x-icon'
 };
 
-// Cache em memoria do dataset - evita um readFileSync bloqueante a cada
-// request em /api/data. Invalidado automaticamente se o arquivo mudar
-// (ex: apos "node regenerate-data.js" com o servidor ja aberto).
+// ─── Rate limiter ─────────────────────────────────────────────────────────────
+
+const rateLimits = new Map(); // ip -> { count, resetAt }
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, r] of rateLimits) {
+    if (now > r.resetAt) rateLimits.delete(ip);
+  }
+}, 60000).unref();
+
+function checkRateLimit(req) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let r = rateLimits.get(ip);
+  if (!r || now > r.resetAt) { r = { count: 0, resetAt: now + RATE_WINDOW_MS }; rateLimits.set(ip, r); }
+  return ++r.count <= RATE_MAX;
+}
+
+// ─── Cache do dataset ─────────────────────────────────────────────────────────
+
 let dataCache = null;
 
 function loadData() {
@@ -47,25 +75,25 @@ function loadData() {
 }
 
 try {
-  fs.watch(DATA_PATH, { persistent: false }, () => {
-    dataCache = null;
-  });
-} catch (_) {
-  // ambientes sem suporte a fs.watch (raro) - cache so expira reiniciando o processo
-}
+  fs.watch(DATA_PATH, { persistent: false }, () => { dataCache = null; });
+} catch (_) {}
+
+// ─── Helpers de rede ──────────────────────────────────────────────────────────
 
 function listLocalIps() {
   const ifaces = os.networkInterfaces();
   const ips = [];
   for (const name of Object.keys(ifaces)) {
     for (const iface of ifaces[name]) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        ips.push({ iface: name, address: iface.address });
+      if (!iface.internal) {
+        ips.push({ iface: name, address: iface.address, family: iface.family });
       }
     }
   }
   return ips;
 }
+
+// ─── HTTP helpers ─────────────────────────────────────────────────────────────
 
 function securityHeaders(extra) {
   return {
@@ -78,24 +106,15 @@ function securityHeaders(extra) {
 
 function sendJson(res, statusCode, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(
-    statusCode,
-    securityHeaders({
-      'Content-Type': 'application/json; charset=utf-8',
-      'Content-Length': Buffer.byteLength(body)
-    })
-  );
+  res.writeHead(statusCode, securityHeaders({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body)
+  }));
   res.end(body);
 }
 
 function sendMethodNotAllowed(res, allow) {
-  res.writeHead(
-    405,
-    securityHeaders({
-      'Content-Type': 'text/plain; charset=utf-8',
-      Allow: allow
-    })
-  );
+  res.writeHead(405, securityHeaders({ 'Content-Type': 'text/plain; charset=utf-8', Allow: allow }));
   res.end('405 - Method Not Allowed');
 }
 
@@ -104,11 +123,32 @@ function sendUnauthorized(res) {
   res.end(JSON.stringify({ error: 'token ausente ou inválido' }));
 }
 
+function sendTooManyRequests(res) {
+  res.writeHead(429, securityHeaders({ 'Content-Type': 'application/json; charset=utf-8' }));
+  res.end(JSON.stringify({ error: 'muitas requisições — aguarde e tente novamente' }));
+}
+
 // Verifica o token de sessão no header X-ShellForge-Token.
-// Rotas de leitura estática e /api/token são isentas.
 function checkToken(req) {
   return req.headers['x-shellforge-token'] === SESSION_TOKEN;
 }
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 4096) reject(new Error('body too large'));
+    });
+    req.on('end', () => {
+      try { resolve(body ? JSON.parse(body) : {}); }
+      catch (_e) { reject(new Error('invalid JSON')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// ─── Arquivos estáticos ───────────────────────────────────────────────────────
 
 function serveStatic(req, res, urlPath) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -119,10 +159,6 @@ function serveStatic(req, res, urlPath) {
   filePath = path.normalize(filePath).replace(/^(\.\.[/\\])+/, '');
   const fullPath = path.join(PUBLIC_DIR, filePath);
 
-  // Checagem robusta contra path traversal: fullPath precisa ser o proprio
-  // PUBLIC_DIR ou estar estritamente dentro dele (com separador de caminho),
-  // nao apenas comecar com a mesma string (o que aceitaria um diretorio
-  // irmao tipo "public-evil" que colide no prefixo).
   const withinPublicDir = fullPath === PUBLIC_DIR || fullPath.startsWith(PUBLIC_DIR + path.sep);
   if (!withinPublicDir) {
     res.writeHead(403, securityHeaders());
@@ -134,71 +170,77 @@ function serveStatic(req, res, urlPath) {
       res.writeHead(404, securityHeaders({ 'Content-Type': 'text/plain; charset=utf-8' }));
       return res.end('404 - Not Found');
     }
+
     const ext = path.extname(fullPath);
-    res.writeHead(
-      200,
-      securityHeaders({
-        'Content-Type': MIME[ext] || 'application/octet-stream',
-        // conteudo estatico pode ser atualizado durante o desenvolvimento;
-        // evita que o navegador sirva uma versao cacheada desatualizada.
-        'Cache-Control': 'no-cache'
-      })
-    );
-    res.end(req.method === 'HEAD' ? undefined : content);
+    let body = content;
+
+    // Injeta token na página principal via data attribute (sem inline scripts, sem quebrar CSP).
+    if (filePath === '/index.html' || filePath === 'index.html') {
+      const html = content.toString('utf8');
+      // Coloca o token no elemento raiz para o front-end ler via dataset.
+      const injected = html.replace(
+        '<div id="app-root">',
+        `<div id="app-root" data-sf-token="${SESSION_TOKEN}">`
+      );
+      body = Buffer.from(injected, 'utf8');
+    }
+
+    res.writeHead(200, securityHeaders({
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-cache'
+    }));
+    res.end(req.method === 'HEAD' ? undefined : body);
   });
 }
 
-// -----------------------------------------------------------------
-// Listeners em andamento: Map<port, { proc, output[], clients[] }>
-// -----------------------------------------------------------------
-const activeListeners = new Map();
+// ─── Listeners ────────────────────────────────────────────────────────────────
 
-// Sanitiza e valida porta (1-65535, inteiro)
+const activeListeners = new Map(); // port -> { proc, pid, output[], clients[], startedAt, logStream, _timeoutId }
+
+function listenerLogPath(port) {
+  return path.join(os.tmpdir(), `shellforge-listener-${port}.log`);
+}
+
 function parsePort(raw) {
   const n = parseInt(String(raw || ''), 10);
   if (!Number.isFinite(n) || n < 1 || n > 65535) return null;
   return n;
 }
 
-// Monta argumentos para o comando de listener sem passar via shell
-function buildListenerArgs(type, port) {
+// Reinicia o temporizador de inatividade de um listener.
+function resetListenerTimeout(port) {
+  const entry = activeListeners.get(port);
+  if (!entry) return;
+  clearTimeout(entry._timeoutId);
+  entry._timeoutId = setTimeout(() => {
+    if (activeListeners.has(port)) {
+      broadcast(port, 'timeout', { message: `listener encerrado por inatividade (${LISTENER_IDLE_TIMEOUT_MS / 60000} min)` });
+      try { entry.proc.kill('SIGTERM'); } catch (_) {}
+    }
+  }, LISTENER_IDLE_TIMEOUT_MS);
+}
+
+// Monta argumentos para o comando de listener sem passar via shell.
+// ipv6=true usa TCP6/flags -6 onde suportado.
+function buildListenerArgs(type, port, ipv6 = false) {
   const p = String(port);
+  const v6 = ipv6 ? ['-6'] : [];
+  const proto = ipv6 ? 'TCP6' : 'TCP';
   const cmds = {
-    nc:     ['nc', ['-lvnp', p]],
-    ncat:   ['ncat', ['-lvnp', p]],
-    socat:  ['socat', [`TCP-LISTEN:${p},reuseaddr,fork`, 'EXEC:/bin/bash,pty,stderr,setsid,sigint,sane']],
-    rlwrap: ['rlwrap', ['nc', '-lvnp', p]],
-    pwncat: ['pwncat-cs', ['-lp', p]]
+    nc:     ['nc',         [...v6, '-lvnp', p]],
+    ncat:   ['ncat',       [...v6, '-lvnp', p]],
+    socat:  ['socat',      [`${proto}-LISTEN:${p},reuseaddr,fork`, 'EXEC:/bin/bash,pty,stderr,setsid,sigint,sane']],
+    rlwrap: ['rlwrap',     ['nc', ...v6, '-lvnp', p]],
+    pwncat: ['pwncat-cs',  ['-lp', p]]
   };
   return cmds[type] || null;
 }
 
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 4096) reject(new Error('body too large'));
-    });
-    req.on('end', () => {
-      try {
-        resolve(body ? JSON.parse(body) : {});
-      } catch (_e) {
-        reject(new Error('invalid JSON'));
-      }
-    });
-    req.on('error', reject);
-  });
-}
-
-// SSE: envia evento para todos os clientes daquele listener
 function broadcast(port, event, data) {
   const entry = activeListeners.get(port);
   if (!entry) return;
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  entry.clients.forEach((res) => {
-    try { res.write(msg); } catch (_) { /* cliente ja desconectado */ }
-  });
+  entry.clients.forEach((res) => { try { res.write(msg); } catch (_) {} });
 }
 
 function handleListenerStart(req, res) {
@@ -209,11 +251,13 @@ function handleListenerStart(req, res) {
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
 
     const type = /^[a-z_-]{1,16}$/.test(body.type || '') ? body.type : 'nc';
+    const ipv6 = body.ipv6 === true;
+
     if (activeListeners.has(port)) return sendJson(res, 409, { error: 'listener ja ativo nessa porta' });
     if (activeListeners.size >= MAX_LISTENERS)
       return sendJson(res, 429, { error: `limite de ${MAX_LISTENERS} listeners simultâneos atingido` });
 
-    const pair = buildListenerArgs(type, port);
+    const pair = buildListenerArgs(type, port, ipv6);
     if (!pair) return sendJson(res, 400, { error: 'tipo de listener desconhecido' });
 
     const [cmd, args] = pair;
@@ -224,30 +268,41 @@ function handleListenerStart(req, res) {
       return sendJson(res, 500, { error: `falha ao iniciar: ${e.message}` });
     }
 
-    const entry = { proc, pid: proc.pid, output: [], clients: [], startedAt: Date.now() };
+    // Abre arquivo de log em /tmp para persistir output além das 200 linhas em memória.
+    let logStream = null;
+    try { logStream = fs.createWriteStream(listenerLogPath(port), { flags: 'a' }); } catch (_) {}
+
+    const entry = { proc, pid: proc.pid, output: [], clients: [], startedAt: Date.now(), logStream, _timeoutId: null };
     activeListeners.set(port, entry);
+    resetListenerTimeout(port);
 
     const onData = (chunk) => {
       const line = chunk.toString();
       entry.output.push(line);
       if (entry.output.length > 200) entry.output.shift();
+      if (logStream) { try { logStream.write(line); } catch (_) {} }
       broadcast(port, 'data', { line });
+      resetListenerTimeout(port);
     };
     proc.stdout.on('data', onData);
     proc.stderr.on('data', onData);
 
     proc.on('close', (code) => {
+      clearTimeout(entry._timeoutId);
+      if (logStream) { try { logStream.end(); } catch (_) {} }
       broadcast(port, 'close', { code });
       entry.clients.forEach((r) => { try { r.end(); } catch (_) {} });
       activeListeners.delete(port);
     });
 
-    proc.on('error', (_err) => {
-      broadcast(port, 'error', { message: _err.message });
+    proc.on('error', (err) => {
+      clearTimeout(entry._timeoutId);
+      if (logStream) { try { logStream.end(); } catch (_) {} }
+      broadcast(port, 'error', { message: err.message });
       activeListeners.delete(port);
     });
 
-    return sendJson(res, 200, { pid: proc.pid, port, type });
+    return sendJson(res, 200, { pid: proc.pid, port, type, ipv6, logFile: listenerLogPath(port) });
   }).catch((e) => sendJson(res, 400, { error: e.message }));
 }
 
@@ -269,12 +324,11 @@ function handleListenerStatus(req, res) {
   if (!checkToken(req)) return sendUnauthorized(res);
   const all = [];
   activeListeners.forEach((entry, port) => {
-    all.push({ port, pid: entry.pid, startedAt: entry.startedAt });
+    all.push({ port, pid: entry.pid, startedAt: entry.startedAt, logFile: listenerLogPath(port) });
   });
   return sendJson(res, 200, { listeners: all });
 }
 
-// SSE de saida de um listener especifico
 function handleListenerEvents(req, res, port) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
   if (!checkToken(req)) return sendUnauthorized(res);
@@ -287,9 +341,8 @@ function handleListenerEvents(req, res, port) {
     Connection: 'keep-alive',
     'X-Accel-Buffering': 'no'
   });
-  res.write(':\n\n'); // keep-alive inicial
+  res.write(':\n\n');
 
-  // replay do historico
   entry.output.forEach((line) => {
     res.write(`event: data\ndata: ${JSON.stringify({ line })}\n\n`);
   });
@@ -301,13 +354,11 @@ function handleListenerEvents(req, res, port) {
   });
 }
 
-// -----------------------------------------------------------------
-// msfvenom via API (spawn sem shell, valida payload/format/lhost/lport)
-// -----------------------------------------------------------------
-const SAFE_PAYLOAD = /^[a-zA-Z0-9/_-]{1,100}$/;
-const SAFE_FORMAT  = /^[a-zA-Z0-9_-]{1,20}$/;
-const SAFE_HOST    = /^[a-zA-Z0-9._:-]{1,64}$/;
-// Cada token de extras deve ser estritamente CHAVE=VALOR (sem flags arbitrárias)
+// ─── msfvenom ─────────────────────────────────────────────────────────────────
+
+const SAFE_PAYLOAD    = /^[a-zA-Z0-9/_-]{1,100}$/;
+const SAFE_FORMAT     = /^[a-zA-Z0-9_-]{1,20}$/;
+const SAFE_HOST       = /^[a-zA-Z0-9._:-]{1,64}$/;
 const SAFE_EXTRA_TOKEN = /^[A-Z_][A-Z0-9_]{0,31}=[^\s]{1,128}$/;
 
 function handleMsfvenom(req, res) {
@@ -333,28 +384,20 @@ function handleMsfvenom(req, res) {
 
     const args = ['-p', payload, `LHOST=${lhost}`, `LPORT=${String(port)}`];
     if (format) args.push('-f', format);
-    if (extraTokens.length) {
-      extraTokens.forEach((s) => args.push(s));
-    }
+    extraTokens.forEach((s) => args.push(s));
     args.push('--platform', 'auto');
 
     execFile('msfvenom', args, { maxBuffer: 8 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
-      if (err) {
-        return sendJson(res, 500, { error: err.message, stderr: stderr.slice(0, 2000) });
-      }
-      // se o formato produz binario, devolve em base64
+      if (err) return sendJson(res, 500, { error: err.message, stderr: stderr.slice(0, 2000) });
       const isBinary = format && ['exe', 'elf', 'macho', 'dll', 'raw'].includes(format);
-      if (isBinary) {
-        return sendJson(res, 200, { base64: Buffer.from(stdout, 'binary').toString('base64'), format });
-      }
+      if (isBinary) return sendJson(res, 200, { base64: Buffer.from(stdout, 'binary').toString('base64'), format });
       return sendJson(res, 200, { output: stdout, format });
     });
   }).catch((e) => sendJson(res, 400, { error: e.message }));
 }
 
-// -----------------------------------------------------------------
-// Metasploit RPC — estado global (uma conexão por instância do servidor)
-// -----------------------------------------------------------------
+// ─── Metasploit RPC ───────────────────────────────────────────────────────────
+
 let msfClient = null;
 
 async function msfGuard() {
@@ -362,7 +405,6 @@ async function msfGuard() {
   return msfClient;
 }
 
-// Valida ID de sessão/console MSF: apenas dígitos, até 10 caracteres.
 function parseMsfId(raw) {
   const s = String(raw || '');
   return /^\d{1,10}$/.test(s) ? s : null;
@@ -377,15 +419,9 @@ function handleMsfConnect(req, res) {
     const user = typeof body.user === 'string' ? body.user.slice(0, 64) : 'msf';
     const pass = typeof body.pass === 'string' ? body.pass.slice(0, 128) : '';
     const ssl  = !!body.ssl;
+    const rejectUnauthorized = body.rejectUnauthorized !== undefined ? !!body.rejectUnauthorized : undefined;
 
-    if (msfClient) {
-      try { await msfClient.logout(); } catch (_) {}
-    }
-    // Para hosts remotos com SSL, valida o certificado por padrão.
-    // O usuário pode forçar rejectUnauthorized=false explicitamente se necessário.
-    const rejectUnauthorized = body.rejectUnauthorized !== undefined
-      ? !!body.rejectUnauthorized
-      : undefined; // deixa MsfRpc decidir pelo host
+    if (msfClient) { try { await msfClient.logout(); } catch (_) {} }
     msfClient = new MsfRpc({ host, port, ssl, rejectUnauthorized });
     try {
       await msfClient.login(user, pass);
@@ -409,7 +445,8 @@ function handleMsfStatus(req, res) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
   if (!checkToken(req)) return sendUnauthorized(res);
   if (!msfClient || !msfClient.token) return sendJson(res, 200, { connected: false });
-  msfClient.version().then((v) => sendJson(res, 200, { connected: true, ...v }))
+  msfClient.version()
+    .then((v) => sendJson(res, 200, { connected: true, ...v }))
     .catch(() => sendJson(res, 200, { connected: false }));
 }
 
@@ -514,15 +551,27 @@ function handleMsfModuleOptions(req, res) {
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
-// Console MSF interativo (uma instancia por cliente via SSE)
-const msfConsoles = new Map(); // consoleId -> { id, clients[] }
+// ─── Consoles MSF ─────────────────────────────────────────────────────────────
+
+const msfConsoles = new Map(); // consoleId -> { id, clients[], lastActivityAt }
+
+// Destrói consoles MSF inativos após CONSOLE_IDLE_MS.
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, con] of msfConsoles.entries()) {
+    if (now - con.lastActivityAt > CONSOLE_IDLE_MS) {
+      if (msfClient) msfClient.consoleDestroy(id).catch(() => {});
+      msfConsoles.delete(id);
+    }
+  }
+}, 5 * 60 * 1000).unref();
 
 function handleMsfConsoleCreate(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
   msfGuard().then(async (c) => {
     const id = await c.consoleCreate();
-    msfConsoles.set(id, { id, clients: [] });
+    msfConsoles.set(id, { id, clients: [], lastActivityAt: Date.now() });
     return sendJson(res, 200, { id });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
@@ -536,6 +585,8 @@ function handleMsfConsoleWrite(req, res) {
     const c = await msfGuard();
     const data = typeof body.data === 'string' ? body.data.slice(0, 65536) : '';
     await c.consoleWrite(id, data);
+    const con = msfConsoles.get(id);
+    if (con) con.lastActivityAt = Date.now();
     return sendJson(res, 200, { ok: true });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
@@ -548,6 +599,8 @@ function handleMsfConsoleRead(req, res) {
     if (!id) return sendJson(res, 400, { error: 'id de console inválido' });
     const c = await msfGuard();
     const r = await c.consoleRead(id);
+    const con = msfConsoles.get(id);
+    if (con) con.lastActivityAt = Date.now();
     return sendJson(res, 200, r);
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
@@ -565,6 +618,8 @@ function handleMsfConsoleDestroy(req, res) {
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
+// ─── Router principal ─────────────────────────────────────────────────────────
+
 function createServer() {
   return http.createServer((req, res) => {
     let url;
@@ -575,38 +630,35 @@ function createServer() {
       return res.end('400 - Bad Request');
     }
 
-    // Rota especial: retorna o token para o front-end na primeira carga.
-    // Apenas acessível via localhost (garantido pelo bind padrão em 127.0.0.1).
-    if (url.pathname === '/api/token') {
+    // Rate limit para todos os endpoints /api/*
+    if (url.pathname.startsWith('/api/') && !checkRateLimit(req)) {
+      return sendTooManyRequests(res);
+    }
+
+    // Ping simples sem autenticação — usado pelo front-end para verificar conectividade.
+    if (url.pathname === '/api/ping') {
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
-      return sendJson(res, 200, { token: SESSION_TOKEN });
+      return sendJson(res, 200, { ok: true, ts: Date.now() });
     }
 
     if (url.pathname === '/api/data') {
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
       if (!checkToken(req)) return sendUnauthorized(res);
-      try {
-        return sendJson(res, 200, loadData());
-      } catch (e) {
-        return sendJson(res, 500, { error: String(e && e.message ? e.message : e) });
-      }
+      try { return sendJson(res, 200, loadData()); }
+      catch (e) { return sendJson(res, 500, { error: String(e && e.message ? e.message : e) }); }
     }
 
     if (url.pathname === '/api/ips') {
       if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
       if (!checkToken(req)) return sendUnauthorized(res);
-      try {
-        return sendJson(res, 200, { ips: listLocalIps() });
-      } catch (e) {
-        return sendJson(res, 500, { error: String(e && e.message ? e.message : e) });
-      }
+      try { return sendJson(res, 200, { ips: listLocalIps() }); }
+      catch (e) { return sendJson(res, 500, { error: String(e && e.message ? e.message : e) }); }
     }
 
-    if (url.pathname === '/api/listener/start') return handleListenerStart(req, res);
-    if (url.pathname === '/api/listener/stop')  return handleListenerStop(req, res);
+    if (url.pathname === '/api/listener/start')  return handleListenerStart(req, res);
+    if (url.pathname === '/api/listener/stop')   return handleListenerStop(req, res);
     if (url.pathname === '/api/listener/status') return handleListenerStatus(req, res);
 
-    // SSE: /api/listener/events/:port
     const evMatch = url.pathname.match(/^\/api\/listener\/events\/(\d+)$/);
     if (evMatch) {
       const port = parsePort(evMatch[1]);
@@ -616,7 +668,6 @@ function createServer() {
 
     if (url.pathname === '/api/msfvenom') return handleMsfvenom(req, res);
 
-    // Metasploit RPC
     if (url.pathname === '/api/msf/connect')         return handleMsfConnect(req, res);
     if (url.pathname === '/api/msf/disconnect')      return handleMsfDisconnect(req, res);
     if (url.pathname === '/api/msf/status')          return handleMsfStatus(req, res);
@@ -638,4 +689,4 @@ function createServer() {
   });
 }
 
-module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN };
+module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath };

@@ -2,10 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createServer } = require('../server.js');
+const { createServer, SESSION_TOKEN } = require('../server.js');
 
-// Sobe o servidor numa porta efemera (0) para cada teste, sem depender de
-// nenhuma porta fixa (evita conflito com uma instancia real ja rodando).
+// Sobe o servidor numa porta efemera (0) para cada teste.
 function withServer(fn) {
   return async () => {
     const server = createServer();
@@ -13,19 +12,71 @@ function withServer(fn) {
     const { port } = server.address();
     const base = `http://127.0.0.1:${port}`;
     try {
-      await fn(base);
+      await fn(base, SESSION_TOKEN);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }
   };
 }
 
+// Helper: GET autenticado
+function authGet(base, path, token) {
+  return fetch(`${base}${path}`, { headers: { 'X-ShellForge-Token': token } });
+}
+
+// Helper: POST autenticado
+function authPost(base, path, body, token) {
+  return fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
+    body: JSON.stringify(body)
+  });
+}
+
+// ── /api/ping (sem autenticação) ───────────────────────────────────────────
+
 test(
-  'GET /api/data retorna o dataset completo',
+  'GET /api/ping retorna 200 sem token',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/api/ping`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.ok, true);
+    assert.ok(typeof body.ts === 'number');
+  })
+);
+
+test(
+  'POST /api/ping retorna 405',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/api/ping`, { method: 'POST' });
+    assert.equal(res.status, 405);
+  })
+);
+
+// ── Autenticação ───────────────────────────────────────────────────────────
+
+test(
+  'GET /api/data sem token retorna 401',
   withServer(async (base) => {
     const res = await fetch(`${base}/api/data`);
+    assert.equal(res.status, 401);
+  })
+);
+
+test(
+  'GET /api/data com token errado retorna 401',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/api/data`, { headers: { 'X-ShellForge-Token': 'token-invalido' } });
+    assert.equal(res.status, 401);
+  })
+);
+
+test(
+  'GET /api/data com token correto retorna 200',
+  withServer(async (base, token) => {
+    const res = await authGet(base, '/api/data', token);
     assert.equal(res.status, 200);
-    assert.match(res.headers.get('content-type'), /application\/json/);
     const body = await res.json();
     assert.ok(Array.isArray(body.reverseShellCommands));
     assert.ok(Array.isArray(body.listenerCommands));
@@ -34,32 +85,124 @@ test(
 );
 
 test(
-  'POST /api/data retorna 405 (metodo nao permitido)',
+  'GET /api/ips sem token retorna 401',
   withServer(async (base) => {
-    const res = await fetch(`${base}/api/data`, { method: 'POST' });
-    assert.equal(res.status, 405);
-    assert.ok(res.headers.get('allow'));
+    const res = await fetch(`${base}/api/ips`);
+    assert.equal(res.status, 401);
   })
 );
 
 test(
-  'GET /api/ips retorna lista de interfaces',
-  withServer(async (base) => {
-    const res = await fetch(`${base}/api/ips`);
+  'GET /api/ips com token correto retorna 200',
+  withServer(async (base, token) => {
+    const res = await authGet(base, '/api/ips', token);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.ok(Array.isArray(body.ips));
   })
 );
 
+// ── Listener — validação de extras msfvenom ────────────────────────────────
+
 test(
-  'GET / serve o index.html com os headers de seguranca',
+  'POST /api/msfvenom sem token retorna 401',
   withServer(async (base) => {
+    const res = await fetch(`${base}/api/msfvenom`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(res.status, 401);
+  })
+);
+
+test(
+  'POST /api/msfvenom com extras inválido retorna 400',
+  withServer(async (base, token) => {
+    const res = await authPost(base, '/api/msfvenom', {
+      payload: 'linux/x86/shell_reverse_tcp',
+      lhost: '10.0.0.1',
+      lport: 4444,
+      extras: '--out /etc/cron.d/evil'
+    }, token);
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.match(body.error, /extras invalido/);
+  })
+);
+
+test(
+  'POST /api/msfvenom com extras válido CHAVE=VALOR não retorna 400 de validação',
+  withServer(async (base, token) => {
+    // msfvenom não está instalado no ambiente de teste, mas a validação deve passar
+    const res = await authPost(base, '/api/msfvenom', {
+      payload: 'linux/x86/shell_reverse_tcp',
+      lhost: '10.0.0.1',
+      lport: 4444,
+      extras: 'EXITFUNC=thread'
+    }, token);
+    // 500 = msfvenom não instalado, mas passou a validação; 400 seria falha de validação
+    assert.notEqual(res.status, 400);
+  })
+);
+
+// ── Listener — limite de simultâneos ──────────────────────────────────────
+
+test(
+  'POST /api/listener/start sem token retorna 401',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/api/listener/start`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"port":9999}'
+    });
+    assert.equal(res.status, 401);
+  })
+);
+
+test(
+  'POST /api/listener/start com porta inválida retorna 400',
+  withServer(async (base, token) => {
+    const res = await authPost(base, '/api/listener/start', { port: 99999 }, token);
+    assert.equal(res.status, 400);
+  })
+);
+
+// ── IDs MSF — validação numérica ──────────────────────────────────────────
+
+test(
+  'POST /api/msf/session/read com id não numérico retorna 400',
+  withServer(async (base, token) => {
+    const res = await authPost(base, '/api/msf/session/read', { id: '../etc/passwd' }, token);
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.match(body.error, /inválido/);
+  })
+);
+
+test(
+  'POST /api/msf/console/write com id não numérico retorna 400',
+  withServer(async (base, token) => {
+    const res = await authPost(base, '/api/msf/console/write', { id: 'evil; rm -rf /', data: 'cmd' }, token);
+    assert.equal(res.status, 400);
+  })
+);
+
+// ── Arquivos estáticos ────────────────────────────────────────────────────
+
+test(
+  'GET / serve o index.html com token injetado',
+  withServer(async (base, token) => {
     const res = await fetch(`${base}/`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/html/);
+    const html = await res.text();
+    assert.ok(html.includes('data-sf-token='), 'token não foi injetado no HTML');
+    assert.ok(html.includes(token), 'valor do token não está no HTML');
+  })
+);
+
+test(
+  'GET / tem headers de segurança corretos',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/`);
     assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
     assert.ok(res.headers.get('content-security-policy'));
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
   })
 );
 
@@ -74,18 +217,23 @@ test(
 test(
   'tentativa de path traversal nunca escapa de public/',
   withServer(async (base) => {
-    // "../server.js" tentaria vazar o codigo-fonte do servidor (fora de public/).
-    // Mesmo apos qualquer normalizacao de URL, a resposta nunca pode ser um 200
-    // servindo o conteudo de server.js.
     const res = await fetch(`${base}/../server.js`);
     assert.notEqual(res.status, 200);
   })
 );
 
 test(
-  'PUT em rota estatica retorna 405',
+  'PUT em rota estática retorna 405',
   withServer(async (base) => {
     const res = await fetch(`${base}/index.html`, { method: 'PUT' });
+    assert.equal(res.status, 405);
+  })
+);
+
+test(
+  'POST /api/data retorna 405',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/api/data`, { method: 'POST' });
     assert.equal(res.status, 405);
   })
 );

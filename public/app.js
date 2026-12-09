@@ -28,35 +28,31 @@
     return [v, set];
   }
 
-  // Token de sessão obtido do servidor na inicialização.
-  let _sessionToken = null;
-
-  async function ensureToken() {
-    if (_sessionToken) return _sessionToken;
-    const r = await fetch('/api/token');
-    const j = await r.json();
-    _sessionToken = j.token;
-    return _sessionToken;
-  }
+  // Token injetado pelo servidor via data attribute no elemento raiz.
+  const _sessionToken = document.getElementById('app-root')?.dataset?.sfToken || '';
 
   async function apiGet(path) {
-    const token = await ensureToken();
-    const r = await fetch(path, { headers: { 'X-ShellForge-Token': token } });
+    const r = await fetch(path, { headers: { 'X-ShellForge-Token': _sessionToken } });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'erro');
     return j;
   }
 
   async function apiPost(path, body) {
-    const token = await ensureToken();
     const r = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
+      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': _sessionToken },
       body: JSON.stringify(body)
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'erro');
     return j;
+  }
+
+  // Remove sequências de escape ANSI do output de processos (nc, socat, etc.).
+  function stripAnsi(str) {
+    // eslint-disable-next-line no-control-regex
+    return str.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').replace(/\x1b[()][A-Z0-9]/g, '');
   }
 
   async function copyClip(text) {
@@ -92,8 +88,25 @@
     return html`<div class=${'toast' + (vis ? ' show' : '')}>${msg}</div>`;
   }
 
-  async function copy(text) { await copyClip(text); toast('copiado para a area de transferencia'); }
-  function dl(name, content) { triggerDl(name, content); toast(`baixando ${name}`); }
+  // Histórico de payloads copiados/baixados nesta sessão (máx 30 entradas).
+  let _historySetFn = () => {};
+  function addToHistory(entry) {
+    _historySetFn(prev => {
+      const list = [entry, ...prev.filter(e => e.ts !== entry.ts)];
+      return list.slice(0, 30);
+    });
+  }
+
+  async function copy(text, name) {
+    await copyClip(text);
+    toast('copiado para a area de transferencia');
+    if (name) addToHistory({ name, cmd: text, ts: Date.now(), action: 'copy' });
+  }
+  function dl(name, content) {
+    triggerDl(name, content);
+    toast(`baixando ${name}`);
+    addToHistory({ name, cmd: content, ts: Date.now(), action: 'download' });
+  }
 
   // ── Chips ──────────────────────────────────────────────────────────
 
@@ -105,19 +118,45 @@
           data-value=${v} onClick=${() => onPick(v)}>${v}</span>`)}
     </div>`;
 
+  // ── Indicador de conectividade ─────────────────────────────────────
+
+  function useServerOnline() {
+    const [online, setOnline] = useState(true);
+    useEffect(() => {
+      let alive = true;
+      async function ping() {
+        try {
+          const r = await fetch('/api/ping');
+          if (alive) setOnline(r.ok);
+        } catch (_) { if (alive) setOnline(false); }
+      }
+      ping();
+      const id = setInterval(ping, 5000);
+      return () => { alive = false; clearInterval(id); };
+    }, []);
+    return online;
+  }
+
   // ── TitleBar ───────────────────────────────────────────────────────
 
-  const TitleBar = ({ theme, onChange }) => html`
-    <div class="titlebar">
-      <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
-      <span class="title">root@kali: ~/shellforge</span>
-      <select class="theme-select" title="Tema" value=${theme}
-        onChange=${e => onChange(e.target.value)}>
-        <option value="dark">terminal (escuro)</option>
-        <option value="light">claro</option>
-        <option value="contrast">alto contraste</option>
-      </select>
-    </div>`;
+  const TitleBar = ({ theme, onChange }) => {
+    const online = useServerOnline();
+    return html`
+      <div class="titlebar">
+        <span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span>
+        <span class="title">root@kali: ~/shellforge</span>
+        <span class=${'server-badge ' + (online ? 'online' : 'offline')}
+          title=${online ? 'servidor online' : 'servidor offline / sem resposta'}>
+          ${online ? '● online' : '● offline'}
+        </span>
+        <select class="theme-select" title="Tema" value=${theme}
+          onChange=${e => onChange(e.target.value)}>
+          <option value="dark">terminal (escuro)</option>
+          <option value="light">claro</option>
+          <option value="contrast">alto contraste</option>
+        </select>
+      </div>`;
+  };
 
   // ── ParamsPanel ────────────────────────────────────────────────────
 
@@ -274,7 +313,7 @@
     const osTags = lib.osTagsOf(entry.meta || []);
 
     function doCopy() {
-      copy(filled); setCopied(true);
+      copy(filled, entry.name); setCopied(true);
       setTimeout(() => setCopied(false), 1000);
     }
 
@@ -379,7 +418,7 @@
         const sse = new EventSource(`/api/listener/events/${p}`);
         sseRef.current = sse;
         sse.addEventListener('data', ev => {
-          try { appendLine(JSON.parse(ev.data).line); } catch (_) {}
+          try { appendLine(stripAnsi(JSON.parse(ev.data).line)); } catch (_) {}
         });
         const done = () => { setRunning(false); setStatus('■ listener encerrado'); sse.close(); sseRef.current = null; };
         sse.addEventListener('close', done);
@@ -914,6 +953,57 @@
       </div>`;
   }
 
+  // ── HistoryPanel ────────────────────────────────────────────────────
+
+  function HistoryPanel() {
+    const [history, setHistory] = useState([]);
+    const [open, setOpen] = useState(false);
+
+    useEffect(() => { _historySetFn = setHistory; return () => { _historySetFn = () => {}; }; }, []);
+
+    if (!history.length) return null;
+
+    function fmt(ts) {
+      const d = new Date(ts);
+      return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+    }
+
+    return html`
+      <div class="panel">
+        <h2 style="cursor:pointer;user-select:none" onClick=${() => setOpen(o => !o)}>
+          ${open ? '▾' : '▸'} Histórico da sessão
+          <span class="count-pill" style="margin-left:8px">${history.length}</span>
+        </h2>
+        ${open ? html`
+          <div class="table-wrap" style="max-height:220px">
+            <table>
+              <thead><tr>
+                <th style="width:60px">hora</th>
+                <th style="width:50px">ação</th>
+                <th style="width:140px">nome</th>
+                <th>comando</th>
+                <th style="width:50px"></th>
+              </tr></thead>
+              <tbody>
+                ${history.map((e, i) => html`
+                  <tr key=${i}>
+                    <td style="font-size:.8em;opacity:.7">${fmt(e.ts)}</td>
+                    <td><span class="meta-tag">${e.action}</span></td>
+                    <td style="font-size:.85em">${e.name}</td>
+                    <td class="cmd-cell" style="font-size:.8em" title="Clique para copiar"
+                      onClick=${() => copy(e.cmd)}>${e.cmd}</td>
+                    <td><button class="copy-btn" onClick=${() => copy(e.cmd)}>copiar</button></td>
+                  </tr>`)}
+              </tbody>
+            </table>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:6px">
+            <button class="copy-btn" onClick=${() => setHistory([])}>limpar histórico</button>
+          </div>
+        ` : null}
+      </div>`;
+  }
+
   // ── App (raiz) ─────────────────────────────────────────────────────
 
   function App() {
@@ -1061,6 +1151,7 @@
           <${AutoListenerPanel} defaultPort=${port} />
           <${MsfvenomPanel} defaultIp=${ip} defaultPort=${port} />
           <${MsfRpcPanel} />
+          <${HistoryPanel} />
         </div>
       </div>
       <${Toast} />`;
