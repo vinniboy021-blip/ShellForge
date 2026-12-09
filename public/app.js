@@ -73,6 +73,25 @@
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
+  // ── Notificação browser ────────────────────────────────────────────
+
+  function requestNotifyPermission() {
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().catch(() => {});
+    }
+  }
+
+  function notifyShellConnected(port) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      new Notification('ShellForge — shell conectado!', {
+        body: `Conexão recebida na porta ${port}`,
+        icon: '/favicon.ico',
+        tag: `sf-connect-${port}`
+      });
+    } catch (_) {}
+  }
+
   // ── Toast (singleton) ──────────────────────────────────────────────
 
   let _toast = () => {};
@@ -89,12 +108,14 @@
     return html`<div class=${'toast' + (vis ? ' show' : '')}>${msg}</div>`;
   }
 
-  // Histórico de payloads copiados/baixados nesta sessão (máx 30 entradas).
+  // Histórico de payloads copiados/baixados — persistido em localStorage (U5).
   let _historySetFn = () => {};
   function addToHistory(entry) {
     _historySetFn(prev => {
       const list = [entry, ...prev.filter(e => e.ts !== entry.ts)];
-      return list.slice(0, 30);
+      const next = list.slice(0, 30);
+      lsSet('shellforge.history', next);
+      return next;
     });
   }
 
@@ -238,14 +259,14 @@
             </select>
           </div>
         </div>
-        <div class="grid" style="margin-top:10px">
+        <div class="grid u-params-extra">
           <div>
             <label> </label>
             <button class="copy-btn" onClick=${detectIp}>detectar IP local</button>
           </div>
           <div>
             <label>Salvar alvo como</label>
-            <div style="display:flex;gap:6px">
+            <div class="u-input-row">
               <input type="text" value=${tName} placeholder="nome do alvo" autocomplete="off"
                 onInput=${e => setTName(e.target.value)} />
               <button class="copy-btn" onClick=${saveTarget}>salvar</button>
@@ -253,7 +274,7 @@
           </div>
           <div>
             <label>Alvos salvos</label>
-            <div style="display:flex;gap:6px">
+            <div class="u-input-row">
               <select value=${tIdx} onChange=${e => loadTarget(e.target.value)}>
                 <option value="">— nenhum —</option>
                 ${targets.map((t, i) => html`
@@ -335,7 +356,7 @@
         </td>
         <td>
           <div>${entry.name}</div>
-          <div style="margin-top:4px">
+          <div class="u-mt4">
             ${osTags.map(t => html`<span key=${t} class="meta-tag">${t}</span>`)}
           </div>
         </td>
@@ -364,19 +385,19 @@
       <div class="panel" id="listener-panel" ref=${panelRef}>
         <h2>4. Listener (no atacante)</h2>
         <div class="listener-row">
-          <div style="flex:1;min-width:220px">
+          <div class="u-listener-select">
             <label>Comando de listener</label>
             <select value=${selectedIdx} onChange=${e => setSelectedIdx(+e.target.value)}>
               ${listenerCommands.map(([n], i) => html`<option key=${i} value=${i}>${n}</option>`)}
             </select>
           </div>
         </div>
-        <div class="table-wrap" style="max-height:90px">
+        <div class="table-wrap u-scroll-90">
           <table><tbody>
             <tr>
-              <td class="cmd-cell" style="width:100%">${filled}</td>
-              <td style="width:60px"><button class="copy-btn" onClick=${() => copy(filled)}>copiar</button></td>
-              <td style="width:60px">
+              <td class="cmd-cell u-w100p">${filled}</td>
+              <td class="u-w60"><button class="copy-btn" onClick=${() => copy(filled)}>copiar</button></td>
+              <td class="u-w60">
                 <button class="copy-btn"
                   onClick=${() => dl(`${lib.slugify(name)}-listener.sh`, filled + '\n')}>
                   baixar
@@ -397,20 +418,38 @@
     const [running, setRunning] = useState(false);
     const [output, setOutput] = useState('');
     const [status, setStatus] = useState('');
+    const [notifyEnabled, setNotifyEnabled] = useState(false);
     const sseRef = useRef(null);
     const outRef = useRef(null);
+    const prevLinesRef = useRef(0);
 
     useEffect(() => { if (!running) setLport(defaultPort); }, [defaultPort]);
 
+    // Detecta nova linha de output que indica shell conectado (U4).
+    function checkForConnection(newLine) {
+      if (!notifyEnabled) return;
+      const low = newLine.toLowerCase();
+      if (low.includes('connect') || low.includes('open') || low.includes('bash') || low.includes('sh:')) {
+        notifyShellConnected(lport);
+      }
+    }
+
     function appendLine(line) {
       setOutput(o => o + line);
+      checkForConnection(line);
       setTimeout(() => { if (outRef.current) outRef.current.scrollTop = outRef.current.scrollHeight; }, 10);
+    }
+
+    async function requestNotify() {
+      await requestNotifyPermission();
+      setNotifyEnabled('Notification' in window && Notification.permission === 'granted');
+      toast(Notification.permission === 'granted' ? 'notificações ativadas' : 'permissão negada');
     }
 
     async function start() {
       const p = parseInt(lport, 10);
       if (!p || p < 1 || p > 65535) { toast('porta inválida'); return; }
-      setOutput(''); setStatus('iniciando...');
+      setOutput(''); setStatus('iniciando...'); prevLinesRef.current = 0;
       try {
         const r = await apiPost('/api/listener/start', { port: p, type: ltype });
         setRunning(true);
@@ -437,10 +476,10 @@
     return html`
       <div class="panel">
         <h2>5. Listener automático</h2>
-        <div class="hint" style="margin-bottom:10px">
+        <div class="hint u-mb10">
           Inicia nc/ncat/socat/pwncat localmente via servidor HTTP (apenas 127.0.0.1).
         </div>
-        <div class="grid" style="margin-bottom:10px">
+        <div class="grid u-mb10">
           <div>
             <label>Ferramenta</label>
             <select value=${ltype} onChange=${e => setLtype(e.target.value)}>
@@ -453,18 +492,19 @@
           </div>
           <div>
             <label>Porta</label>
-            <input type="text" value=${lport} autocomplete="off" style="width:100px"
+            <input type="text" value=${lport} autocomplete="off" class="u-w100"
               onInput=${e => setLport(e.target.value)} />
           </div>
-          <div style="display:flex;align-items:flex-end;gap:6px">
+          <div class="u-flex-ae u-gap6">
             <button class="copy-btn" onClick=${start} disabled=${running}>▶ iniciar</button>
             <button class="copy-btn" onClick=${stop} disabled=${!running}>■ parar</button>
+            <button class="copy-btn" onClick=${requestNotify} title="Receber notificação quando shell conectar">🔔</button>
           </div>
         </div>
-        <div class="hint" style="margin-bottom:6px">${status}</div>
+        <div class="hint u-mb6">${status}</div>
         ${running || output ? html`
-          <div class="table-wrap" style="max-height:200px;overflow-y:auto" ref=${outRef}>
-            <pre style="margin:0;padding:6px;font-size:.85em;white-space:pre-wrap;word-break:break-all">${output}</pre>
+          <div class="table-wrap u-scroll-200" ref=${outRef}>
+            <pre class="u-pre-out">${output}</pre>
           </div>` : null}
       </div>`;
   }
@@ -516,8 +556,8 @@
     return html`
       <div class="panel">
         <h2>6. msfvenom (geração real de payload)</h2>
-        <div class="hint" style="margin-bottom:10px">Chama msfvenom localmente via API. Requer Metasploit instalado.</div>
-        <div class="grid" style="margin-bottom:10px">
+        <div class="hint u-hint-top">Chama msfvenom localmente via API. Requer Metasploit instalado.</div>
+        <div class="grid u-mb10">
           <div>
             <label>Payload</label>
             <input type="text" value=${payload} autocomplete="off"
@@ -529,7 +569,7 @@
           </div>
           <div>
             <label>LPORT</label>
-            <input type="text" value=${lport} autocomplete="off" style="width:100px"
+            <input type="text" value=${lport} autocomplete="off" class="u-w100"
               onInput=${e => setLport(e.target.value)} />
           </div>
           <div>
@@ -545,15 +585,15 @@
               onInput=${e => setExtras(e.target.value)} />
           </div>
         </div>
-        <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+        <div class="u-btn-row">
           <button class="copy-btn" onClick=${generate} disabled=${loading}>⚡ gerar payload</button>
           ${result ? html`<button class="copy-btn" onClick=${doDownload}>baixar arquivo</button>` : null}
           ${result && result.output ? html`<button class="copy-btn" onClick=${() => copy(result.output)}>copiar saida</button>` : null}
         </div>
-        <div class="hint" style="margin-bottom:6px">${status}</div>
+        <div class="hint u-hint-sm">${status}</div>
         ${outputText ? html`
-          <div class="table-wrap" style="max-height:200px;overflow-y:auto">
-            <pre style="margin:0;padding:6px;font-size:.85em;white-space:pre-wrap;word-break:break-all">${outputText}</pre>
+          <div class="table-wrap u-scroll-200">
+            <pre class="u-pre-out">${outputText}</pre>
           </div>` : null}
       </div>`;
   }
@@ -609,43 +649,43 @@
 
     return html`
       <div>
-        <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+        <div class="u-tag-row">
           <button class="copy-btn" onClick=${refresh}>↺ atualizar</button>
         </div>
-        <div class="table-wrap" style="max-height:180px">
+        <div class="table-wrap u-scroll-180">
           <table>
             <thead><tr>
-              <th style="width:40px">ID</th><th style="width:100px">Tipo</th>
+              <th class="u-w60">ID</th><th class="u-w100">Tipo</th>
               <th>Host remoto</th><th>Info</th>
-              <th style="width:60px"></th><th style="width:60px"></th>
+              <th class="u-w60"></th><th class="u-w60"></th>
             </tr></thead>
             <tbody>
               ${sessions.length === 0
-                ? html`<tr><td colspan="6" style="opacity:.5">nenhuma sessão ativa</td></tr>`
+                ? html`<tr><td colspan="6" class="u-opacity-5">nenhuma sessão ativa</td></tr>`
                 : sessions.map(s => html`
                   <tr key=${s.id}>
                     <td>${s.id}</td>
                     <td><span class="meta-tag">${s.type || '?'}</span></td>
                     <td>${s.tunnel_peer || s.target_host || '?'}</td>
-                    <td style="font-size:.8em;opacity:.7">${s.info || ''}</td>
+                    <td class="u-fs-xs u-opacity-7">${s.info || ''}</td>
                     <td><button class="copy-btn" onClick=${() => openSession(s.id, s.type)}>abrir</button></td>
-                    <td><button class="copy-btn" style="color:var(--danger)"
+                    <td><button class="copy-btn u-danger"
                       onClick=${() => stopSession(s.id)}>×</button></td>
                   </tr>`)}
             </tbody>
           </table>
         </div>
         ${selId ? html`
-          <div style="margin-top:10px">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-              <strong style="font-size:.9em">Sessão #${selId} (${selType})</strong>
+          <div class="u-mt10">
+            <div class="u-session-header">
+              <strong class="u-session-title">Sessão #${selId} (${selType})</strong>
               <button class="copy-btn" onClick=${closeSession}>fechar</button>
             </div>
-            <div class="table-wrap" style="max-height:220px;overflow-y:auto" ref=${outRef}>
-              <pre style="margin:0;padding:6px;font-size:.82em;white-space:pre-wrap;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:4px">${output}</pre>
+            <div class="table-wrap u-scroll-220" ref=${outRef}>
+              <pre class="u-pre-sm">${output}</pre>
             </div>
-            <div style="display:flex;gap:6px;margin-top:6px">
-              <input type="text" value=${input} style="flex:1" autocomplete="off"
+            <div class="u-flex u-gap6 u-mt6">
+              <input type="text" value=${input} class="u-flex1" autocomplete="off"
                 placeholder="comando... (Enter para enviar)"
                 onInput=${e => setInput(e.target.value)}
                 onKeyDown=${e => { if (e.key === 'Enter') sendCmd(); }} />
@@ -719,20 +759,20 @@
 
     return html`
       <div>
-        <div style="display:flex;gap:6px;margin-bottom:6px">
+        <div class="u-btn-row-sm">
           <button class="copy-btn" onClick=${newConsole}>+ novo console</button>
-          <select style="flex:1" value=${selId} onChange=${e => switchConsole(e.target.value)}>
+          <select class="u-flex1" value=${selId} onChange=${e => switchConsole(e.target.value)}>
             <option value="">— nenhum —</option>
             ${consoles.map(id => html`<option key=${id} value=${id}>console #${id}</option>`)}
           </select>
           <button class="copy-btn" onClick=${destroyConsole}>destruir</button>
         </div>
-        <div class="table-wrap" style="max-height:220px;overflow-y:auto" ref=${outRef}>
-          <pre style="margin:0;padding:6px;font-size:.82em;white-space:pre-wrap;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:4px">${output}</pre>
+        <div class="table-wrap u-scroll-220" ref=${outRef}>
+          <pre class="u-pre-sm">${output}</pre>
         </div>
-        <div class="hint" style="margin:4px 0">${prompt}</div>
-        <div style="display:flex;gap:6px;margin-top:4px">
-          <input type="text" value=${input} style="flex:1" autocomplete="off"
+        <div class="hint u-mb4">${prompt}</div>
+        <div class="u-flex u-gap6 u-mt4">
+          <input type="text" value=${input} class="u-flex1" autocomplete="off"
             placeholder="comando msfconsole... (Enter para enviar)"
             onInput=${e => setInput(e.target.value)}
             onKeyDown=${e => { if (e.key === 'Enter') send(); }} />
@@ -793,7 +833,7 @@
 
     return html`
       <div>
-        <div class="grid" style="margin-bottom:8px">
+        <div class="grid u-mb8">
           <div>
             <label>Tipo</label>
             <select value=${mtype} onChange=${e => setMtype(e.target.value)}>
@@ -808,26 +848,26 @@
               onInput=${e => setMname(e.target.value)}
               onKeyDown=${e => { if (e.key === 'Enter') search(); }} />
           </div>
-          <div style="display:flex;align-items:flex-end;gap:6px">
+          <div class="u-flex-ae u-gap6">
             <button class="copy-btn" onClick=${loadOpts}>opções</button>
             <button class="copy-btn" onClick=${search}>buscar</button>
           </div>
         </div>
         ${searchResults ? html`
-          <div class="table-wrap" style="max-height:120px;overflow-y:auto;margin-bottom:8px">
+          <div class="u-search-results">
             <table><tbody>
               ${searchResults.map((m, i) => html`
                 <tr key=${i}>
-                  <td style="font-size:.8em"><span class="meta-tag">${m.type || '?'}</span></td>
-                  <td style="font-size:.8em">${m.fullname || m.name || ''}</td>
-                  <td style="font-size:.75em;opacity:.7">${(m.description || '').slice(0, 60)}</td>
-                  <td><button class="copy-btn" style="font-size:.8em" onClick=${() => pickModule(m)}>usar</button></td>
+                  <td class="u-fs-xs"><span class="meta-tag">${m.type || '?'}</span></td>
+                  <td class="u-fs-xs">${m.fullname || m.name || ''}</td>
+                  <td class="u-fs-xxs u-opacity-7">${(m.description || '').slice(0, 60)}</td>
+                  <td><button class="copy-btn u-fs-xs" onClick=${() => pickModule(m)}>usar</button></td>
                 </tr>`)}
             </tbody></table>
           </div>` : null}
         ${options ? html`
-          <div style="margin-bottom:8px">
-            <div class="hint" style="margin-bottom:4px">Opções:</div>
+          <div class="u-opts-wrap">
+            <div class="hint u-opts-title">Opções:</div>
             <div class="grid">
               ${Object.entries(options).map(([k, m]) => html`
                 <div key=${k}>
@@ -839,7 +879,7 @@
             </div>
           </div>
           <button class="copy-btn" onClick=${run}>▶ executar</button>` : null}
-        <div class="hint" style="margin-top:6px">${status}</div>
+        <div class="hint u-hint-top4">${status}</div>
       </div>`;
   }
 
@@ -861,20 +901,20 @@
 
     return html`
       <div>
-        <div style="display:flex;justify-content:flex-end;margin-bottom:6px">
+        <div class="u-tag-row">
           <button class="copy-btn" onClick=${refresh}>↺ atualizar</button>
         </div>
-        <div class="table-wrap" style="max-height:180px">
+        <div class="table-wrap u-scroll-180">
           <table>
-            <thead><tr><th>ID</th><th>Nome</th><th style="width:60px"></th></tr></thead>
+            <thead><tr><th>ID</th><th>Nome</th><th class="u-w60"></th></tr></thead>
             <tbody>
               ${jobs.length === 0
-                ? html`<tr><td colspan="3" style="opacity:.5">nenhum job ativo</td></tr>`
+                ? html`<tr><td colspan="3" class="u-opacity-5">nenhum job ativo</td></tr>`
                 : jobs.map(j => html`
                   <tr key=${j.id}>
                     <td>${j.id}</td>
-                    <td style="font-size:.9em">${j.name}</td>
-                    <td><button class="copy-btn" style="color:var(--danger)"
+                    <td class="u-fs-sm">${j.name}</td>
+                    <td><button class="copy-btn u-danger"
                       onClick=${() => stopJob(j.id)}>×</button></td>
                   </tr>`)}
             </tbody>
@@ -918,32 +958,32 @@
     return html`
       <div class="panel">
         <h2>7. Metasploit RPC</h2>
-        <div class="hint" style="margin-bottom:10px">
+        <div class="hint u-hint-top">
           Conecta ao msfrpcd local ou remoto.
           Inicie com: <code>msfrpcd -P senha -S false</code> (sem SSL) ou <code>msfrpcd -P senha</code> (SSL).
         </div>
-        <div class="grid" style="margin-bottom:10px">
+        <div class="grid u-mb10">
           <div><label>Host msfrpcd</label>
             <input type="text" value=${host} autocomplete="off" onInput=${e => setHost(e.target.value)} /></div>
           <div><label>Porta</label>
-            <input type="text" value=${port} autocomplete="off" style="width:90px"
+            <input type="text" value=${port} autocomplete="off" class="u-w90"
               onInput=${e => setPort(e.target.value)} /></div>
           <div><label>Usuário</label>
             <input type="text" value=${user} autocomplete="off" onInput=${e => setUser(e.target.value)} /></div>
           <div><label>Senha</label>
             <input type="password" value=${pass} onInput=${e => setPass(e.target.value)} /></div>
-          <div style="display:flex;align-items:flex-end;gap:6px">
-            <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+          <div class="u-flex-ae u-gap6">
+            <label class="u-flex u-gap4 u-cursor-pointer">
               <input type="checkbox" checked=${ssl} onChange=${e => setSsl(e.target.checked)} /> SSL
             </label>
             <button class="copy-btn" onClick=${connect} disabled=${connected}>conectar</button>
             <button class="copy-btn" onClick=${disconnect} disabled=${!connected}>desconectar</button>
           </div>
         </div>
-        <div class="hint" style="margin-bottom:10px">${connInfo}</div>
+        <div class="hint u-mb10">${connInfo}</div>
         ${connected ? html`
           <div>
-            <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">
+            <div class="u-msf-tabs">
               ${MSF_TABS.map(tab => html`
                 <button key=${tab}
                   class=${'copy-btn msfrpc-tab-btn' + (activeTab === tab ? ' active' : '')}
@@ -957,10 +997,11 @@
   // ── HistoryPanel ────────────────────────────────────────────────────
 
   function HistoryPanel() {
-    const [history, setHistory] = useState([]);
+    // U5: histórico persistido em localStorage
+    const [history, setHistory] = useLS('shellforge.history', []);
     const [open, setOpen] = useState(false);
 
-    useEffect(() => { _historySetFn = setHistory; return () => { _historySetFn = () => {}; }; }, []);
+    useEffect(() => { _historySetFn = setHistory; return () => { _historySetFn = () => {}; }; }, [setHistory]);
 
     if (!history.length) return null;
 
@@ -971,34 +1012,34 @@
 
     return html`
       <div class="panel">
-        <h2 style="cursor:pointer;user-select:none" onClick=${() => setOpen(o => !o)}>
+        <h2 class="u-history-header" onClick=${() => setOpen(o => !o)}>
           ${open ? '▾' : '▸'} Histórico da sessão
-          <span class="count-pill" style="margin-left:8px">${history.length}</span>
+          <span class="count-pill u-ml8">${history.length}</span>
         </h2>
         ${open ? html`
-          <div class="table-wrap" style="max-height:220px">
+          <div class="table-wrap u-scroll-220">
             <table>
               <thead><tr>
-                <th style="width:60px">hora</th>
-                <th style="width:50px">ação</th>
-                <th style="width:140px">nome</th>
+                <th class="u-w60">hora</th>
+                <th class="u-w60">ação</th>
+                <th class="u-w100">nome</th>
                 <th>comando</th>
-                <th style="width:50px"></th>
+                <th class="u-w60"></th>
               </tr></thead>
               <tbody>
                 ${history.map((e, i) => html`
                   <tr key=${i}>
-                    <td style="font-size:.8em;opacity:.7">${fmt(e.ts)}</td>
+                    <td class="u-fs-xs u-opacity-7">${fmt(e.ts)}</td>
                     <td><span class="meta-tag">${e.action}</span></td>
-                    <td style="font-size:.85em">${e.name}</td>
-                    <td class="cmd-cell" style="font-size:.8em" title="Clique para copiar"
+                    <td class="u-fs-sm">${e.name}</td>
+                    <td class="cmd-cell u-fs-xs" title="Clique para copiar"
                       onClick=${() => copy(e.cmd)}>${e.cmd}</td>
                     <td><button class="copy-btn" onClick=${() => copy(e.cmd)}>copiar</button></td>
                   </tr>`)}
               </tbody>
             </table>
           </div>
-          <div style="display:flex;justify-content:flex-end;margin-top:6px">
+          <div class="u-history-footer">
             <button class="copy-btn" onClick=${() => setHistory([])}>limpar histórico</button>
           </div>
         ` : null}
@@ -1073,7 +1114,7 @@
       }
     }
 
-    if (data === null) return html`<div class="terminal"><div class="body"><div class="hint" style="color:var(--danger)">erro ao carregar dados — recarregue a página.</div></div></div>`;
+    if (data === null) return html`<div class="terminal"><div class="body"><div class="hint u-danger">erro ao carregar dados — recarregue a página.</div></div></div>`;
     if (!data) return html`<div class="terminal"><div class="body"><div class="hint">carregando...</div></div></div>`;
 
     const filtered = data.reverseShellCommands.filter(e => {
@@ -1122,12 +1163,12 @@
               <table>
                 <thead>
                   <tr>
-                    <th style="width:26px"></th>
-                    <th style="width:170px">Nome</th>
+                    <th class="u-w26"></th>
+                    <th class="u-w170">Nome</th>
                     <th>Comando</th>
-                    <th style="width:56px"></th>
-                    <th style="width:56px"></th>
-                    <th style="width:56px"></th>
+                    <th class="u-w56"></th>
+                    <th class="u-w56"></th>
+                    <th class="u-w56"></th>
                   </tr>
                 </thead>
                 <tbody id="payload-tbody">

@@ -2,7 +2,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createServer, SESSION_TOKEN } = require('../server.js');
+const {
+  createServer, SESSION_TOKEN,
+  rateLimits, rateStrictLimits,
+  RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS,
+  activeListeners, MAX_LISTENERS
+} = require('../server.js');
 const { decodeMP, encodeMP } = require('../msfrpc.js');
 
 // Sobe o servidor numa porta efemera (0) para cada teste.
@@ -319,5 +324,58 @@ test(
     const buf = Buffer.from(bytes);
     const result = decodeMP(buf);
     assert.ok(result !== undefined);
+  }
+);
+
+// ── Rate limit global (Q1) ────────────────────────────────────────────────────
+
+test(
+  'rate limit global retorna 429 ao exceder RATE_MAX requisições',
+  withServer(async (base, token) => {
+    const ip = '127.0.0.1';
+    // Zera contadores para IP local neste servidor
+    rateLimits.delete(ip); rateLimits.delete('::1'); rateLimits.delete('::ffff:127.0.0.1');
+
+    // Faz RATE_MAX requisições autenticadas (devem passar)
+    for (let i = 0; i < RATE_MAX; i++) {
+      await fetch(`${base}/api/ping`);
+    }
+
+    // A próxima deve retornar 429
+    const res = await fetch(`${base}/api/ping`);
+    assert.equal(res.status, 429);
+
+    // Limpa para não contaminar outros testes
+    rateLimits.clear();
+  })
+);
+
+// ── Rate limit estrito (Q2) ───────────────────────────────────────────────────
+
+test(
+  'rate limit estrito retorna 429 ao exceder RATE_STRICT_MAX em /api/listener/start',
+  withServer(async (base, token) => {
+    rateStrictLimits.clear();
+
+    // Faz RATE_STRICT_MAX tentativas (todas falharão por porta inválida, mas passam pelo rate limit)
+    for (let i = 0; i < RATE_STRICT_MAX; i++) {
+      await authPost(base, '/api/listener/start', { port: 99999 }, token);
+    }
+
+    // A próxima deve retornar 429 (bloqueada pelo rate limit antes de checar a porta)
+    const res = await authPost(base, '/api/listener/start', { port: 99999 }, token);
+    assert.equal(res.status, 429);
+
+    rateStrictLimits.clear();
+  })
+);
+
+// ── MAX_LISTENERS (Q3) ────────────────────────────────────────────────────────
+
+test(
+  'MAX_LISTENERS é exportado e tem valor razoável',
+  () => {
+    assert.ok(typeof MAX_LISTENERS === 'number');
+    assert.ok(MAX_LISTENERS >= 1 && MAX_LISTENERS <= 100);
   }
 );

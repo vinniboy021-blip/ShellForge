@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run tests
+        run: node --test
+
+      - name: Check for no external dependencies
+        run: |
+          # ShellForge não deve ter dependências em produção
+          node -e "
+            const pkg = require('./package.json');
+            const deps = pkg.dependencies || {};
+            const count = Object.keys(deps).length;
+            if (count > 0) {
+              console.error('Dependências externas encontradas:', deps);
+              process.exit(1);
+            }
+            console.log('OK: sem dependências externas');
+          "

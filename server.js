@@ -29,9 +29,12 @@ const LISTENER_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 // Tempo (ms) de inatividade para destruir um console MSF (1 hora).
 const CONSOLE_IDLE_MS = 60 * 60 * 1000;
 
-// Rate limit: máx requisições por janela de tempo por IP.
+// Rate limit global: máx requisições por janela de tempo por IP.
 const RATE_MAX = 200;
 const RATE_WINDOW_MS = 10000;
+// Rate limit estrito: para rotas que disparam processos externos (msfvenom, listener).
+const RATE_STRICT_MAX = 10;
+const RATE_STRICT_WINDOW_MS = 60000;
 
 const DATA_PATH = path.join(__dirname, 'data.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -47,15 +50,18 @@ const MIME = {
 
 // ─── Rate limiter ─────────────────────────────────────────────────────────────
 
-const rateLimits = new Map(); // ip -> { count, resetAt }
+const rateLimits = new Map();       // ip -> { count, resetAt }
+const rateStrictLimits = new Map(); // ip -> { count, resetAt }
 
-// Limpa entradas expiradas na mesma frequência da janela de rate limit (não a cada 60s).
 setInterval(() => {
   const now = Date.now();
-  for (const [ip, r] of rateLimits) {
-    if (now > r.resetAt) rateLimits.delete(ip);
-  }
+  for (const [ip, r] of rateLimits) if (now > r.resetAt) rateLimits.delete(ip);
 }, RATE_WINDOW_MS).unref();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, r] of rateStrictLimits) if (now > r.resetAt) rateStrictLimits.delete(ip);
+}, RATE_STRICT_WINDOW_MS).unref();
 
 function checkRateLimit(req) {
   const ip = req.socket.remoteAddress || 'unknown';
@@ -63,6 +69,15 @@ function checkRateLimit(req) {
   let r = rateLimits.get(ip);
   if (!r || now > r.resetAt) { r = { count: 0, resetAt: now + RATE_WINDOW_MS }; rateLimits.set(ip, r); }
   return ++r.count <= RATE_MAX;
+}
+
+// Rate limit estrito para rotas que disparam processos externos.
+function checkStrictRateLimit(req) {
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let r = rateStrictLimits.get(ip);
+  if (!r || now > r.resetAt) { r = { count: 0, resetAt: now + RATE_STRICT_WINDOW_MS }; rateStrictLimits.set(ip, r); }
+  return ++r.count <= RATE_STRICT_MAX;
 }
 
 // ─── Cache do dataset ─────────────────────────────────────────────────────────
@@ -99,7 +114,7 @@ function listLocalIps() {
 function securityHeaders(extra) {
   return {
     'X-Content-Type-Options': 'nosniff',
-    'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'",
+    'Content-Security-Policy': "default-src 'self'; style-src 'self'; script-src 'self'",
     'X-Frame-Options': 'DENY',
     ...extra
   };
@@ -257,6 +272,7 @@ function broadcast(port, event, data) {
 function handleListenerStart(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (!checkStrictRateLimit(req)) return sendTooManyRequests(res);
   readBody(req).then((body) => {
     const port = parsePort(body.port);
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
@@ -384,6 +400,7 @@ const SAFE_EXTRA_TOKEN = /^[A-Z_][A-Z0-9_]{0,31}=[^\s]{1,128}$/;
 function handleMsfvenom(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (!checkStrictRateLimit(req)) return sendTooManyRequests(res);
   readBody(req).then((body) => {
     const { payload, lhost, lport, format, extras } = body;
 
@@ -713,4 +730,4 @@ function createServer() {
   });
 }
 
-module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath };
+module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath, rateLimits, rateStrictLimits, RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS, MAX_LISTENERS };
