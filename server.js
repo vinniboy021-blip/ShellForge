@@ -49,12 +49,13 @@ const MIME = {
 
 const rateLimits = new Map(); // ip -> { count, resetAt }
 
+// Limpa entradas expiradas na mesma frequência da janela de rate limit (não a cada 60s).
 setInterval(() => {
   const now = Date.now();
   for (const [ip, r] of rateLimits) {
     if (now > r.resetAt) rateLimits.delete(ip);
   }
-}, 60000).unref();
+}, RATE_WINDOW_MS).unref();
 
 function checkRateLimit(req) {
   const ip = req.socket.remoteAddress || 'unknown';
@@ -113,6 +114,11 @@ function sendJson(res, statusCode, obj) {
   res.end(body);
 }
 
+function sendBodyError(res, e) {
+  if (e && e.statusCode === 413) return sendJson(res, 413, { error: 'payload too large' });
+  return sendJson(res, 400, { error: e ? e.message : 'bad request' });
+}
+
 function sendMethodNotAllowed(res, allow) {
   res.writeHead(405, securityHeaders({ 'Content-Type': 'text/plain; charset=utf-8', Allow: allow }));
   res.end('405 - Method Not Allowed');
@@ -128,9 +134,15 @@ function sendTooManyRequests(res) {
   res.end(JSON.stringify({ error: 'muitas requisições — aguarde e tente novamente' }));
 }
 
-// Verifica o token de sessão no header X-ShellForge-Token.
+// Verifica o token via cookie HttpOnly (interface web) ou header X-ShellForge-Token (API/CLI).
+// Cookie: enviado automaticamente pelo browser em fetch e EventSource (same-origin).
+// Header: mantido para retrocompatibilidade e uso direto via curl/scripts.
 function checkToken(req) {
-  return req.headers['x-shellforge-token'] === SESSION_TOKEN;
+  const header = req.headers['x-shellforge-token'];
+  if (header) return header === SESSION_TOKEN;
+  const raw = req.headers.cookie || '';
+  const m = raw.match(/(?:^|;\s*)sf_token=([^;]+)/);
+  return m ? m[1] === SESSION_TOKEN : false;
 }
 
 function readBody(req) {
@@ -138,7 +150,9 @@ function readBody(req) {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk;
-      if (body.length > 4096) reject(new Error('body too large'));
+      if (body.length > 4096) {
+        reject(Object.assign(new Error('body too large'), { statusCode: 413 }));
+      }
     });
     req.on('end', () => {
       try { resolve(body ? JSON.parse(body) : {}); }
@@ -172,24 +186,21 @@ function serveStatic(req, res, urlPath) {
     }
 
     const ext = path.extname(fullPath);
-    let body = content;
-
-    // Injeta token na página principal via data attribute (sem inline scripts, sem quebrar CSP).
-    if (filePath === '/index.html' || filePath === 'index.html') {
-      const html = content.toString('utf8');
-      // Coloca o token no elemento raiz para o front-end ler via dataset.
-      const injected = html.replace(
-        '<div id="app-root">',
-        `<div id="app-root" data-sf-token="${SESSION_TOKEN}">`
-      );
-      body = Buffer.from(injected, 'utf8');
-    }
-
-    res.writeHead(200, securityHeaders({
+    const headers = securityHeaders({
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache'
-    }));
-    res.end(req.method === 'HEAD' ? undefined : body);
+    });
+
+    // Define cookie HttpOnly ao servir index.html:
+    // - HttpOnly: JS não consegue ler → token nunca fica exposto no DOM
+    // - SameSite=Strict: protege contra CSRF
+    // - Browser envia automaticamente em fetch e EventSource (same-origin)
+    if (filePath === '/index.html' || filePath === 'index.html') {
+      headers['Set-Cookie'] = `sf_token=${SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/`;
+    }
+
+    res.writeHead(200, headers);
+    res.end(req.method === 'HEAD' ? undefined : content);
   });
 }
 
@@ -268,9 +279,18 @@ function handleListenerStart(req, res) {
       return sendJson(res, 500, { error: `falha ao iniciar: ${e.message}` });
     }
 
-    // Abre arquivo de log em /tmp para persistir output além das 200 linhas em memória.
+    // Abre arquivo de log em /tmp. Verifica symlink antes de criar para evitar symlink attack.
     let logStream = null;
-    try { logStream = fs.createWriteStream(listenerLogPath(port), { flags: 'a' }); } catch (_) {}
+    try {
+      const logPath = listenerLogPath(port);
+      try {
+        const st = fs.lstatSync(logPath);
+        if (st.isSymbolicLink()) throw new Error('symlink detectado no caminho do log');
+      } catch (e) {
+        if (e.code !== 'ENOENT') throw e; // ENOENT = arquivo não existe ainda, ok
+      }
+      logStream = fs.createWriteStream(logPath, { flags: 'a' });
+    } catch (_) {}
 
     const entry = { proc, pid: proc.pid, output: [], clients: [], startedAt: Date.now(), logStream, _timeoutId: null };
     activeListeners.set(port, entry);
@@ -303,7 +323,7 @@ function handleListenerStart(req, res) {
     });
 
     return sendJson(res, 200, { pid: proc.pid, port, type, ipv6, logFile: listenerLogPath(port) });
-  }).catch((e) => sendJson(res, 400, { error: e.message }));
+  }).catch((e) => sendBodyError(res, e));
 }
 
 function handleListenerStop(req, res) {
@@ -316,7 +336,7 @@ function handleListenerStop(req, res) {
     if (!entry) return sendJson(res, 404, { error: 'nenhum listener nessa porta' });
     try { entry.proc.kill('SIGTERM'); } catch (_) {}
     return sendJson(res, 200, { stopped: true, port });
-  }).catch((e) => sendJson(res, 400, { error: e.message }));
+  }).catch((e) => sendBodyError(res, e));
 }
 
 function handleListenerStatus(req, res) {
@@ -388,12 +408,16 @@ function handleMsfvenom(req, res) {
     args.push('--platform', 'auto');
 
     execFile('msfvenom', args, { maxBuffer: 8 * 1024 * 1024, timeout: 120000 }, (err, stdout, stderr) => {
-      if (err) return sendJson(res, 500, { error: err.message, stderr: stderr.slice(0, 2000) });
+      if (err) {
+        // stderr pode conter caminhos internos e versões — logado no servidor, não exposto ao cliente
+        process.stderr.write(`[msfvenom] ${err.message}\n${stderr.slice(0, 500)}\n`);
+        return sendJson(res, 500, { error: 'msfvenom falhou — verifique o log do servidor' });
+      }
       const isBinary = format && ['exe', 'elf', 'macho', 'dll', 'raw'].includes(format);
       if (isBinary) return sendJson(res, 200, { base64: Buffer.from(stdout, 'binary').toString('base64'), format });
       return sendJson(res, 200, { output: stdout, format });
     });
-  }).catch((e) => sendJson(res, 400, { error: e.message }));
+  }).catch((e) => sendBodyError(res, e));
 }
 
 // ─── Metasploit RPC ───────────────────────────────────────────────────────────
@@ -431,7 +455,7 @@ function handleMsfConnect(req, res) {
       msfClient = null;
       return sendJson(res, 401, { error: e.message });
     }
-  }).catch((e) => sendJson(res, 400, { error: e.message }));
+  }).catch((e) => sendBodyError(res, e));
 }
 
 function handleMsfDisconnect(req, res) {

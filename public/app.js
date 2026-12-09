@@ -28,11 +28,12 @@
     return [v, set];
   }
 
-  // Token injetado pelo servidor via data attribute no elemento raiz.
-  const _sessionToken = document.getElementById('app-root')?.dataset?.sfToken || '';
+  // Autenticação via cookie HttpOnly definido pelo servidor ao servir index.html.
+  // O browser envia o cookie automaticamente em fetch (same-origin) e EventSource.
+  // Não há token visível no DOM ou no JS — JS não consegue ler cookies HttpOnly.
 
   async function apiGet(path) {
-    const r = await fetch(path, { headers: { 'X-ShellForge-Token': _sessionToken } });
+    const r = await fetch(path);
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || 'erro');
     return j;
@@ -41,7 +42,7 @@
   async function apiPost(path, body) {
     const r = await fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': _sessionToken },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
     const j = await r.json();
@@ -1038,8 +1039,8 @@
       else document.documentElement.removeAttribute('data-theme');
     }, [theme]);
 
-    // carregar dados
-    useEffect(() => { fetch('/api/data').then(r => r.json()).then(setData); }, []);
+    // carregar dados (cookie enviado automaticamente — sem token explícito necessário)
+    useEffect(() => { apiGet('/api/data').then(setData).catch(() => setData(null)); }, []);
 
     // atalhos de teclado
     useEffect(() => {
@@ -1072,6 +1073,7 @@
       }
     }
 
+    if (data === null) return html`<div class="terminal"><div class="body"><div class="hint" style="color:var(--danger)">erro ao carregar dados — recarregue a página.</div></div></div>`;
     if (!data) return html`<div class="terminal"><div class="body"><div class="hint">carregando...</div></div></div>`;
 
     const filtered = data.reverseShellCommands.filter(e => {

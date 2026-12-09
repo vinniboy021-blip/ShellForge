@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createServer, SESSION_TOKEN } = require('../server.js');
+const { decodeMP, encodeMP } = require('../msfrpc.js');
 
 // Sobe o servidor numa porta efemera (0) para cada teste.
 function withServer(fn) {
@@ -19,16 +20,30 @@ function withServer(fn) {
   };
 }
 
-// Helper: GET autenticado
+// Helper: GET autenticado via header (simula chamada de API/CLI)
 function authGet(base, path, token) {
   return fetch(`${base}${path}`, { headers: { 'X-ShellForge-Token': token } });
 }
 
-// Helper: POST autenticado
+// Helper: GET autenticado via cookie (simula browser)
+function cookieGet(base, path, token) {
+  return fetch(`${base}${path}`, { headers: { Cookie: `sf_token=${token}` } });
+}
+
+// Helper: POST autenticado via header
 function authPost(base, path, body, token) {
   return fetch(`${base}${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
+    body: JSON.stringify(body)
+  });
+}
+
+// Helper: POST autenticado via cookie
+function cookiePost(base, path, body, token) {
+  return fetch(`${base}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: `sf_token=${token}` },
     body: JSON.stringify(body)
   });
 }
@@ -185,14 +200,36 @@ test(
 // ── Arquivos estáticos ────────────────────────────────────────────────────
 
 test(
-  'GET / serve o index.html com token injetado',
+  'GET / serve o index.html e define Set-Cookie HttpOnly',
   withServer(async (base, token) => {
     const res = await fetch(`${base}/`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type'), /text\/html/);
+    const cookie = res.headers.get('set-cookie') || '';
+    assert.ok(cookie.includes(`sf_token=${token}`), 'cookie sf_token não foi definido');
+    assert.ok(cookie.toLowerCase().includes('httponly'), 'cookie não tem flag HttpOnly');
+    assert.ok(cookie.toLowerCase().includes('samesite=strict'), 'cookie não tem SameSite=Strict');
+    // Token NÃO deve aparecer no HTML (não mais em data-sf-token)
     const html = await res.text();
-    assert.ok(html.includes('data-sf-token='), 'token não foi injetado no HTML');
-    assert.ok(html.includes(token), 'valor do token não está no HTML');
+    assert.ok(!html.includes('data-sf-token='), 'data-sf-token ainda existe no HTML (remoção falhou)');
+  })
+);
+
+test(
+  'GET /api/data autenticado via cookie retorna 200',
+  withServer(async (base, token) => {
+    const res = await cookieGet(base, '/api/data', token);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(Array.isArray(body.reverseShellCommands));
+  })
+);
+
+test(
+  'GET /api/data com cookie errado retorna 401',
+  withServer(async (base) => {
+    const res = await cookieGet(base, '/api/data', 'token-falso-123');
+    assert.equal(res.status, 401);
   })
 );
 
@@ -236,4 +273,51 @@ test(
     const res = await fetch(`${base}/api/data`, { method: 'POST' });
     assert.equal(res.status, 405);
   })
+);
+
+// ── Limite de tamanho de body (A2) ────────────────────────────────────────────
+
+test(
+  'POST com body > 4096 bytes retorna 413',
+  withServer(async (base, token) => {
+    const big = JSON.stringify({ payload: 'x'.repeat(5000) });
+    const res = await fetch(`${base}/api/msfvenom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
+      body: big
+    });
+    assert.equal(res.status, 413);
+  })
+);
+
+// ── Recursão msgpack (B3) ─────────────────────────────────────────────────────
+
+test(
+  'decodeMP lança ao exceder profundidade máxima de 100',
+  () => {
+    // Monta array aninhado de profundidade 110: [[[...[]]...]]
+    // fixarray com 1 elemento: 0x91
+    const depth = 110;
+    const bytes = new Uint8Array(depth + 1);
+    for (let i = 0; i < depth; i++) bytes[i] = 0x91; // fixarray len=1
+    bytes[depth] = 0xc0; // null no fundo
+    const buf = Buffer.from(bytes);
+    assert.throws(
+      () => decodeMP(buf),
+      /profundidade máxima/
+    );
+  }
+);
+
+test(
+  'decodeMP aceita aninhamento dentro do limite',
+  () => {
+    const depth = 50;
+    const bytes = new Uint8Array(depth + 1);
+    for (let i = 0; i < depth; i++) bytes[i] = 0x91;
+    bytes[depth] = 0xc0;
+    const buf = Buffer.from(bytes);
+    const result = decodeMP(buf);
+    assert.ok(result !== undefined);
+  }
 );

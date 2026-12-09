@@ -73,36 +73,40 @@ function encodeMP(val) {
 
 // ─── Decoder msgpack ─────────────────────────────────────────────────────────
 
-function _decodeArray(buf, offset, len) {
+const DECODE_MAX_DEPTH = 100;
+
+function _decodeArray(buf, offset, len, depth) {
   const arr = [];
   let off = offset;
   for (let i = 0; i < len; i++) {
-    const r = decodeMP(buf, off);
+    const r = decodeMP(buf, off, depth);
     arr.push(r.val);
     off = r.end;
   }
   return { val: arr, end: off };
 }
 
-function _decodeMap(buf, offset, len) {
+function _decodeMap(buf, offset, len, depth) {
   const obj = {};
   let off = offset;
   for (let i = 0; i < len; i++) {
-    const k = decodeMP(buf, off); off = k.end;
-    const v = decodeMP(buf, off); off = v.end;
+    const k = decodeMP(buf, off, depth); off = k.end;
+    const v = decodeMP(buf, off, depth); off = v.end;
     const key = Buffer.isBuffer(k.val) ? k.val.toString('utf8') : String(k.val);
     obj[key] = v.val;
   }
   return { val: obj, end: off };
 }
 
-function decodeMP(buf, offset) {
+function decodeMP(buf, offset, depth) {
   const off = offset || 0;
+  const d = (depth || 0) + 1;
+  if (d > DECODE_MAX_DEPTH) throw new Error(`msgpack: profundidade máxima de ${DECODE_MAX_DEPTH} excedida`);
   const b = buf[off];
 
   if (b <= 0x7f)              return { val: b, end: off + 1 };
-  if ((b & 0xf0) === 0x80)    return _decodeMap(buf, off + 1, b & 0x0f);
-  if ((b & 0xf0) === 0x90)    return _decodeArray(buf, off + 1, b & 0x0f);
+  if ((b & 0xf0) === 0x80)    return _decodeMap(buf, off + 1, b & 0x0f, d);
+  if ((b & 0xf0) === 0x90)    return _decodeArray(buf, off + 1, b & 0x0f, d);
   if ((b & 0xe0) === 0xa0) {
     const len = b & 0x1f;
     return { val: buf.slice(off + 1, off + 1 + len).toString('utf8'), end: off + 1 + len };
@@ -127,10 +131,10 @@ function decodeMP(buf, offset) {
     case 0xd9: { const len = buf[off+1]; return { val: buf.slice(off+2, off+2+len).toString('utf8'), end: off+2+len }; }
     case 0xda: { const len = buf.readUInt16BE(off+1); return { val: buf.slice(off+3, off+3+len).toString('utf8'), end: off+3+len }; }
     case 0xdb: { const len = buf.readUInt32BE(off+1); return { val: buf.slice(off+5, off+5+len).toString('utf8'), end: off+5+len }; }
-    case 0xdc: { const len = buf.readUInt16BE(off+1); return _decodeArray(buf, off+3, len); }
-    case 0xdd: { const len = buf.readUInt32BE(off+1); return _decodeArray(buf, off+5, len); }
-    case 0xde: { const len = buf.readUInt16BE(off+1); return _decodeMap(buf, off+3, len); }
-    case 0xdf: { const len = buf.readUInt32BE(off+1); return _decodeMap(buf, off+5, len); }
+    case 0xdc: { const len = buf.readUInt16BE(off+1); return _decodeArray(buf, off+3, len, d); }
+    case 0xdd: { const len = buf.readUInt32BE(off+1); return _decodeArray(buf, off+5, len, d); }
+    case 0xde: { const len = buf.readUInt16BE(off+1); return _decodeMap(buf, off+3, len, d); }
+    case 0xdf: { const len = buf.readUInt32BE(off+1); return _decodeMap(buf, off+5, len, d); }
     default: throw new Error(`msgpack: tipo desconhecido 0x${b.toString(16)} no offset ${off}`);
   }
 }

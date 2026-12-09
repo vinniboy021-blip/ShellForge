@@ -137,6 +137,17 @@ function isProcessAlive(pid) {
   }
 }
 
+// No Linux, verifica se o processo ainda é o shellforge (evita matar PID reutilizado pelo OS).
+function isShellForgeProcess(pid) {
+  if (process.platform !== 'linux') return true;
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    return cmdline.includes('shellforge') || cmdline.includes('revshell-cli');
+  } catch (_) {
+    return false;
+  }
+}
+
 function writePid(port, pid) {
   fs.writeFileSync(pidFilePath(port), String(pid), 'utf8');
 }
@@ -153,6 +164,12 @@ function cmdStop(opts) {
   const pid = readPid(opts.port);
   if (!pid || !isProcessAlive(pid)) {
     console.log(`Nenhum shellforge rodando na porta ${opts.port} (pidfile ausente ou processo morto).`);
+    removePidFile(opts.port);
+    return;
+  }
+  // Protege contra PID reuse: confere que o processo ainda é o shellforge antes de enviar sinal.
+  if (!isShellForgeProcess(pid)) {
+    console.error(`[!] PID ${pid} no pidfile não parece ser um processo shellforge (possível reutilização de PID). Abortando.`);
     removePidFile(opts.port);
     return;
   }
