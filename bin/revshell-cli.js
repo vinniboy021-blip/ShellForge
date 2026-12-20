@@ -5,7 +5,41 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createServer, listLocalIps, SESSION_TOKEN } = require('../server.js');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+
+// ─── TLS (certificado auto-assinado) ─────────────────────────────────────────
+
+function tlsConfigDir() {
+  return path.join(os.homedir(), '.config', 'shellforge');
+}
+
+function ensureCert() {
+  const dir = tlsConfigDir();
+  const keyPath  = path.join(dir, 'key.pem');
+  const certPath = path.join(dir, 'cert.pem');
+
+  if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
+    return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+  }
+
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048',
+      '-keyout', keyPath, '-out', certPath,
+      '-days', '3650', '-nodes',
+      '-subj', '/CN=shellforge/O=ShellForge/C=XX'
+    ], { stdio: 'pipe' });
+    fs.chmodSync(keyPath, 0o600);
+    fs.chmodSync(certPath, 0o644);
+    console.log(`  Certificado TLS gerado em ${dir}`);
+  } catch (e) {
+    console.error(`\n[!] Falha ao gerar certificado TLS: ${e.message}`);
+    console.error('    Certifique-se de que openssl está instalado (apt install openssl).\n');
+    process.exit(1);
+  }
+  return { key: fs.readFileSync(keyPath), cert: fs.readFileSync(certPath) };
+}
 
 function pidFilePath(port) {
   return path.join(os.tmpdir(), `shellforge-${port}.pid`);
@@ -26,6 +60,7 @@ function parseArgs(argv) {
     open: true,
     exposed: false,
     daemon: false,
+    tls: false,
     command: null, // 'stop' | 'status' | null (rodar em foreground)
     portError: null
   };
@@ -55,6 +90,8 @@ function parseArgs(argv) {
       opts.open = false;
     } else if (a === '--daemon' || a === '-d') {
       opts.daemon = true;
+    } else if (a === '--tls') {
+      opts.tls = true;
     } else if (a === '--help' || a === '-h') {
       opts.help = true;
     }
@@ -77,6 +114,7 @@ Opcoes:
       --expose         Faz bind em 0.0.0.0 (acessivel na rede) - cuidado
   -d, --daemon         Roda em background (desacoplado do terminal)
       --no-open        Nao abrir o navegador automaticamente
+      --tls            Habilita HTTPS com certificado auto-assinado (gerado em ~/.config/shellforge/)
   -h, --help           Mostra esta ajuda
 
 Por padrao o servidor so escuta em 127.0.0.1 (localhost). Use --expose
@@ -219,7 +257,9 @@ function runForeground(opts) {
     return;
   }
 
-  const server = createServer();
+  const tlsOpts = opts.tls ? ensureCert() : null;
+  const proto   = tlsOpts ? 'https' : 'http';
+  const server  = createServer(tlsOpts);
 
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
@@ -239,11 +279,12 @@ function runForeground(opts) {
 
   server.listen(opts.port, opts.host, () => {
     writePid(opts.port, process.pid);
-    const localUrl = `http://127.0.0.1:${opts.port}`;
+    const localUrl = `${proto}://127.0.0.1:${opts.port}`;
     const ips = listLocalIps();
 
     console.log('\n\x1b[32m ShellForge \x1b[0m — gerador interativo de shells (CTF/pentest)\n');
     console.log(`  Interface web : \x1b[36m${localUrl}\x1b[0m`);
+    if (tlsOpts) console.log(`  TLS           : ativo (certificado auto-assinado — aceite no navegador)`);
     console.log(`  Token sessão  : \x1b[33m${SESSION_TOKEN}\x1b[0m  (gerado aleatoriamente; reiniciar gera um novo)`);
 
     if (opts.exposed) {
@@ -251,7 +292,7 @@ function runForeground(opts) {
         `  \x1b[33m[!] servidor exposto em ${opts.host} - sem autenticacao, qualquer um na rede acessa.\x1b[0m`
       );
       for (const ip of ips) {
-        console.log(`  Acessivel em  : \x1b[36mhttp://${ip.address}:${opts.port}\x1b[0m  (${ip.iface})`);
+        console.log(`  Acessivel em  : \x1b[36m${proto}://${ip.address}:${opts.port}\x1b[0m  (${ip.iface})`);
       }
     } else {
       console.log(`  Bind          : ${opts.host} (apenas local; use --expose para liberar na rede)`);
@@ -259,9 +300,7 @@ function runForeground(opts) {
 
     console.log(`\n  Ctrl+C para encerrar.\n`);
 
-    if (opts.open) {
-      openBrowser(localUrl);
-    }
+    if (opts.open) openBrowser(localUrl);
   });
 
   const shutdown = () => {

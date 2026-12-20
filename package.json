@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node bin/revshell-cli.js",
     "test": "node --test test/*.test.js",
+    "coverage": "node --test --experimental-test-coverage test/*.test.js",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

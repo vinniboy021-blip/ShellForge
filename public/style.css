@@ -423,9 +423,11 @@ a { color: #6fb8ff; }
 .u-flex-wrap  { display: flex; flex-wrap: wrap; }
 .u-flex-col   { display: flex; flex-direction: column; }
 .u-flex-ae    { display: flex; align-items: flex-end; }
+.u-flex-av    { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .u-gap6   { gap: 6px; }
 .u-gap4   { gap: 4px; }
 .u-flex1  { flex: 1; min-width: 0; }
+.u-w120   { width: 120px; min-width: 120px; }
 .u-w100   { width: 100px; }
 .u-w90    { width: 90px; }
 .u-w60    { width: 60px; }
@@ -470,6 +472,25 @@ a { color: #6fb8ff; }
 .u-msf-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
 .u-history-header { cursor: pointer; user-select: none; }
 .u-history-footer { display: flex; justify-content: flex-end; margin-top: 6px; }
+.u-history-search { width: 100%; margin-bottom: 8px; }
+
+/* Indicador "shell conectado" no listener automático */
+.listener-output-wrap { transition: border-color .3s, box-shadow .3s; }
+.listener-output-wrap.connected {
+  border-color: var(--clr-ok) !important;
+  box-shadow: 0 0 6px var(--clr-ok);
+}
+.listener-connected-badge {
+  display: inline-block;
+  color: var(--clr-ok);
+  font-size: .78em;
+  font-weight: bold;
+  animation: blink-badge 1.2s ease-in-out 3;
+}
+@keyframes blink-badge {
+  0%, 100% { opacity: 1; }
+  50%       { opacity: .3; }
+}
 .u-session-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 .u-session-title  { font-size: .9em; font-weight: bold; }
 .u-hint-top { margin-bottom: 10px; }
@@ -480,9 +501,7 @@ a { color: #6fb8ff; }
 .u-opts-wrap { margin-bottom: 8px; }
 .u-w26  { width: 26px; }
 .u-w56  { width: 56px; }
-.u-w100 { width: 100px; }
 .u-w170 { width: 170px; }
-.u-w100p { width: 100%; }
 .u-notify-banner {
   background: var(--accent);
   color: #000;

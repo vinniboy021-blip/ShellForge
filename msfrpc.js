@@ -170,6 +170,7 @@ class MsfRpc {
   }
 
   _request(body) {
+    const MSF_MAX_RESPONSE = 32 * 1024 * 1024; // 32 MB
     return new Promise((resolve, reject) => {
       const proto = this.ssl ? https : http;
       const opts = {
@@ -182,7 +183,15 @@ class MsfRpc {
       };
       const req = proto.request(opts, (res) => {
         const chunks = [];
-        res.on('data', (c) => chunks.push(c));
+        let total = 0;
+        res.on('data', (c) => {
+          total += c.length;
+          if (total > MSF_MAX_RESPONSE) {
+            req.destroy();
+            return reject(new Error('resposta do msfrpcd excede limite de 32 MB'));
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
           try {
             const buf = Buffer.concat(chunks);

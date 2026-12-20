@@ -9,7 +9,8 @@
  * Uso autorizado: pentest, CTF e labs de segurança próprios/contratados.
  */
 
-const http = require('http');
+const http  = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -22,6 +23,12 @@ const SESSION_TOKEN = crypto.randomBytes(32).toString('hex');
 
 // Número máximo de listeners simultâneos permitidos.
 const MAX_LISTENERS = 10;
+
+// Número máximo de consoles MSF simultâneos permitidos.
+const MAX_MSF_CONSOLES = 10;
+
+// Número máximo de clientes SSE por listener.
+const MAX_SSE_CLIENTS = 5;
 
 // Tempo (ms) sem atividade para encerrar um listener automaticamente (30 min).
 const LISTENER_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -116,6 +123,8 @@ function securityHeaders(extra) {
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'self'; style-src 'self'; script-src 'self'",
     'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     ...extra
   };
 }
@@ -152,28 +161,47 @@ function sendTooManyRequests(res) {
 // Verifica o token via cookie HttpOnly (interface web) ou header X-ShellForge-Token (API/CLI).
 // Cookie: enviado automaticamente pelo browser em fetch e EventSource (same-origin).
 // Header: mantido para retrocompatibilidade e uso direto via curl/scripts.
+const SESSION_TOKEN_BUF = Buffer.from(SESSION_TOKEN);
+
+function timingSafeEqual(candidate) {
+  try {
+    const ab = Buffer.from(String(candidate));
+    if (ab.length !== SESSION_TOKEN_BUF.length) {
+      // comprimentos diferentes: gasta tempo equivalente antes de retornar false
+      crypto.timingSafeEqual(SESSION_TOKEN_BUF, SESSION_TOKEN_BUF);
+      return false;
+    }
+    return crypto.timingSafeEqual(ab, SESSION_TOKEN_BUF);
+  } catch (_) { return false; }
+}
+
 function checkToken(req) {
   const header = req.headers['x-shellforge-token'];
-  if (header) return header === SESSION_TOKEN;
+  if (header) return timingSafeEqual(header);
   const raw = req.headers.cookie || '';
   const m = raw.match(/(?:^|;\s*)sf_token=([^;]+)/);
-  return m ? m[1] === SESSION_TOKEN : false;
+  return m ? timingSafeEqual(m[1]) : false;
 }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let body = '';
+    let done = false;
     req.on('data', (chunk) => {
+      if (done) return;
       body += chunk;
       if (body.length > 4096) {
+        done = true;
         reject(Object.assign(new Error('body too large'), { statusCode: 413 }));
       }
     });
     req.on('end', () => {
+      if (done) return;
+      done = true;
       try { resolve(body ? JSON.parse(body) : {}); }
       catch (_e) { reject(new Error('invalid JSON')); }
     });
-    req.on('error', reject);
+    req.on('error', (e) => { if (!done) { done = true; reject(e); } });
   });
 }
 
@@ -211,7 +239,7 @@ function serveStatic(req, res, urlPath) {
     // - SameSite=Strict: protege contra CSRF
     // - Browser envia automaticamente em fetch e EventSource (same-origin)
     if (filePath === '/index.html' || filePath === 'index.html') {
-      headers['Set-Cookie'] = `sf_token=${SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/`;
+      headers['Set-Cookie'] = `sf_token=${SESSION_TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400`;
     }
 
     res.writeHead(200, headers);
@@ -266,7 +294,8 @@ function broadcast(port, event, data) {
   const entry = activeListeners.get(port);
   if (!entry) return;
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  entry.clients.forEach((res) => { try { res.write(msg); } catch (_) {} });
+  entry.clients = entry.clients.filter((r) => !r.writableEnded);
+  entry.clients.forEach((r) => { try { r.write(msg); } catch (_) {} });
 }
 
 function handleListenerStart(req, res) {
@@ -290,10 +319,11 @@ function handleListenerStart(req, res) {
     const [cmd, args] = pair;
     let proc;
     try {
-      proc = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      proc = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     } catch (e) {
       return sendJson(res, 500, { error: `falha ao iniciar: ${e.message}` });
     }
+    if (proc.pid == null) return sendJson(res, 500, { error: 'processo não iniciou (pid indefinido)' });
 
     // Abre arquivo de log em /tmp. Verifica symlink antes de criar para evitar symlink attack.
     let logStream = null;
@@ -305,7 +335,7 @@ function handleListenerStart(req, res) {
       } catch (e) {
         if (e.code !== 'ENOENT') throw e; // ENOENT = arquivo não existe ainda, ok
       }
-      logStream = fs.createWriteStream(logPath, { flags: 'a' });
+      logStream = fs.createWriteStream(logPath, { flags: 'a', mode: 0o600 });
     } catch (_) {}
 
     const entry = { proc, pid: proc.pid, output: [], clients: [], startedAt: Date.now(), logStream, _timeoutId: null };
@@ -345,6 +375,7 @@ function handleListenerStart(req, res) {
 function handleListenerStop(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (!checkStrictRateLimit(req)) return sendTooManyRequests(res);
   readBody(req).then((body) => {
     const port = parsePort(body.port);
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
@@ -365,11 +396,37 @@ function handleListenerStatus(req, res) {
   return sendJson(res, 200, { listeners: all });
 }
 
+function handleListenerWrite(req, res) {
+  if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
+  if (!checkToken(req)) return sendUnauthorized(res);
+  readBody(req).then((body) => {
+    const port = parsePort(body.port);
+    if (!port) return sendJson(res, 400, { error: 'porta invalida' });
+    const entry = activeListeners.get(port);
+    if (!entry) return sendJson(res, 404, { error: 'nenhum listener ativo nessa porta' });
+    if (!entry.proc.stdin || entry.proc.stdin.destroyed) {
+      return sendJson(res, 409, { error: 'stdin do listener não disponível (use socat ou pwncat para pty interativo)' });
+    }
+    const data = typeof body.data === 'string' ? body.data.slice(0, 65536) : '';
+    try {
+      entry.proc.stdin.write(data);
+    } catch (e) {
+      return sendJson(res, 500, { error: `falha ao escrever no stdin: ${e.message}` });
+    }
+    resetListenerTimeout(port);
+    return sendJson(res, 200, { ok: true, bytes: Buffer.byteLength(data) });
+  }).catch((e) => sendBodyError(res, e));
+}
+
 function handleListenerEvents(req, res, port) {
   if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
   if (!checkToken(req)) return sendUnauthorized(res);
   const entry = activeListeners.get(port);
   if (!entry) return sendJson(res, 404, { error: 'nenhum listener ativo nessa porta' });
+
+  // Verificar limite ANTES de abrir a resposta SSE — não é possível mudar status após writeHead.
+  if (entry.clients.length >= MAX_SSE_CLIENTS)
+    return sendJson(res, 429, { error: 'limite de clientes SSE atingido para esta porta' });
 
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -394,7 +451,8 @@ function handleListenerEvents(req, res, port) {
 
 const SAFE_PAYLOAD    = /^[a-zA-Z0-9/_-]{1,100}$/;
 const SAFE_FORMAT     = /^[a-zA-Z0-9_-]{1,20}$/;
-const SAFE_HOST       = /^[a-zA-Z0-9._:-]{1,64}$/;
+// Aceita hostname/IPv4 ou IPv6 entre colchetes: [::1], [2001:db8::1]
+const SAFE_HOST       = /^(?:[a-zA-Z0-9._-]{1,64}|\[[\da-fA-F:]{3,45}\])$/;
 const SAFE_EXTRA_TOKEN = /^[A-Z_][A-Z0-9_]{0,31}=[^\s]{1,128}$/;
 
 function handleMsfvenom(req, res) {
@@ -432,7 +490,10 @@ function handleMsfvenom(req, res) {
       }
       const isBinary = format && ['exe', 'elf', 'macho', 'dll', 'raw'].includes(format);
       if (isBinary) return sendJson(res, 200, { base64: Buffer.from(stdout, 'binary').toString('base64'), format });
-      return sendJson(res, 200, { output: stdout, format });
+      // Trunca output texto a 512 KB para evitar resposta JSON excessivamente grande.
+      const TEXT_LIMIT = 512 * 1024;
+      const out = stdout.length > TEXT_LIMIT ? stdout.slice(0, TEXT_LIMIT) + '\n[truncado]' : stdout;
+      return sendJson(res, 200, { output: out, format });
     });
   }).catch((e) => sendBodyError(res, e));
 }
@@ -440,6 +501,7 @@ function handleMsfvenom(req, res) {
 // ─── Metasploit RPC ───────────────────────────────────────────────────────────
 
 let msfClient = null;
+let msfConnecting = false;
 
 async function msfGuard() {
   if (!msfClient || !msfClient.token) throw new Error('não conectado ao msfrpcd');
@@ -454,7 +516,10 @@ function parseMsfId(raw) {
 function handleMsfConnect(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (msfConnecting) return sendJson(res, 409, { error: 'conexão com msfrpcd já em andamento' });
   readBody(req).then(async (body) => {
+    if (msfConnecting) return sendJson(res, 409, { error: 'conexão já em andamento' });
+    msfConnecting = true;
     const host = /^[a-zA-Z0-9._-]{1,64}$/.test(body.host || '') ? body.host : '127.0.0.1';
     const port = parsePort(body.port) || 55553;
     const user = typeof body.user === 'string' ? body.user.slice(0, 64) : 'msf';
@@ -463,16 +528,18 @@ function handleMsfConnect(req, res) {
     const rejectUnauthorized = body.rejectUnauthorized !== undefined ? !!body.rejectUnauthorized : undefined;
 
     if (msfClient) { try { await msfClient.logout(); } catch (_) {} }
-    msfClient = new MsfRpc({ host, port, ssl, rejectUnauthorized });
+    const candidate = new MsfRpc({ host, port, ssl, rejectUnauthorized });
     try {
-      await msfClient.login(user, pass);
-      const ver = await msfClient.version();
+      await candidate.login(user, pass);
+      const ver = await candidate.version();
+      msfClient = candidate;
+      msfConnecting = false;
       return sendJson(res, 200, { connected: true, ...ver });
     } catch (e) {
-      msfClient = null;
+      msfConnecting = false;
       return sendJson(res, 401, { error: e.message });
     }
-  }).catch((e) => sendBodyError(res, e));
+  }).catch((e) => { msfConnecting = false; sendBodyError(res, e); });
 }
 
 function handleMsfDisconnect(req, res) {
@@ -562,7 +629,15 @@ function handleMsfModuleRun(req, res) {
     const type = /^[a-z]+$/.test(body.type || '') ? body.type : 'auxiliary';
     const name = typeof body.name === 'string' ? body.name.slice(0, 200) : '';
     if (!name) throw new Error('name obrigatorio');
-    const opts = typeof body.options === 'object' && body.options ? body.options : {};
+    const rawOpts = typeof body.options === 'object' && body.options ? body.options : {};
+    // Achata para um nível: apenas chaves string com valores escalares aceitos pelo MSF.
+    const opts = {};
+    for (const [k, v] of Object.entries(rawOpts)) {
+      if (typeof k === 'string' && k.length <= 64 &&
+          (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) {
+        opts[k.slice(0, 64)] = typeof v === 'string' ? v.slice(0, 512) : v;
+      }
+    }
     const result = await c.moduleRun(type, name, opts);
     return sendJson(res, 200, result);
   }).catch((e) => sendJson(res, 500, { error: e.message }));
@@ -597,22 +672,83 @@ function handleMsfModuleOptions(req, res) {
 const msfConsoles = new Map(); // consoleId -> { id, clients[], lastActivityAt }
 
 // Destrói consoles MSF inativos após CONSOLE_IDLE_MS.
+// Remove do Map independente de msfClient estar conectado — evita leak de entradas órfãs.
 setInterval(() => {
   const now = Date.now();
   for (const [id, con] of msfConsoles.entries()) {
     if (now - con.lastActivityAt > CONSOLE_IDLE_MS) {
-      if (msfClient) msfClient.consoleDestroy(id).catch(() => {});
+      if (con._pollTimer) { clearInterval(con._pollTimer); con._pollTimer = null; }
+      con.sseClients.forEach(c => { try { c.end(); } catch (_) {} });
       msfConsoles.delete(id);
+      if (msfClient) msfClient.consoleDestroy(id).catch(() => {});
     }
   }
 }, 5 * 60 * 1000).unref();
 
+// Poller interno do console MSF para SSE: lê output do msfrpcd e empurra para clientes.
+function startConsolePoller(id) {
+  const con = msfConsoles.get(id);
+  if (!con || con._pollTimer) return;
+
+  async function doPoll() {
+    const c = msfConsoles.get(id);
+    if (!c) return;
+    if (c.sseClients.length === 0) {
+      clearInterval(c._pollTimer);
+      c._pollTimer = null;
+      return;
+    }
+    if (!msfClient) return;
+    try {
+      const r = await msfClient.consoleRead(id);
+      if (r.data || r.prompt !== undefined) {
+        const payload = JSON.stringify({ data: r.data || '', prompt: r.prompt || '', busy: !!r.busy });
+        const msg = `event: data\ndata: ${payload}\n\n`;
+        c.sseClients = c.sseClients.filter(s => !s.writableEnded);
+        c.sseClients.forEach(s => { try { s.write(msg); } catch (_) {} });
+        c.lastActivityAt = Date.now();
+      }
+    } catch (_) {}
+  }
+
+  con._pollTimer = setInterval(doPoll, 300);
+}
+
+function handleMsfConsoleEvents(req, res, id) {
+  if (req.method !== 'GET') return sendMethodNotAllowed(res, 'GET');
+  if (!checkToken(req)) return sendUnauthorized(res);
+  const con = msfConsoles.get(id);
+  if (!con) return sendJson(res, 404, { error: 'console não encontrado' });
+
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no'
+  });
+  res.write(':\n\n');
+
+  con.sseClients.push(res);
+  startConsolePoller(id);
+
+  req.on('close', () => {
+    const idx = con.sseClients.indexOf(res);
+    if (idx >= 0) con.sseClients.splice(idx, 1);
+    if (con.sseClients.length === 0 && con._pollTimer) {
+      clearInterval(con._pollTimer);
+      con._pollTimer = null;
+    }
+  });
+}
+
 function handleMsfConsoleCreate(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (msfConsoles.size >= MAX_MSF_CONSOLES)
+    return sendJson(res, 429, { error: `limite de ${MAX_MSF_CONSOLES} consoles MSF atingido` });
   msfGuard().then(async (c) => {
     const id = await c.consoleCreate();
-    msfConsoles.set(id, { id, clients: [], lastActivityAt: Date.now() });
+    msfConsoles.set(id, { id, clients: [], sseClients: [], _pollTimer: null, lastActivityAt: Date.now() });
     return sendJson(res, 200, { id });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
@@ -652,17 +788,22 @@ function handleMsfConsoleDestroy(req, res) {
   readBody(req).then(async (body) => {
     const id = parseMsfId(body.id);
     if (!id) return sendJson(res, 400, { error: 'id de console inválido' });
+    const con = msfConsoles.get(id);
+    if (con) {
+      if (con._pollTimer) { clearInterval(con._pollTimer); con._pollTimer = null; }
+      con.sseClients.forEach(s => { try { s.end(); } catch (_) {} });
+    }
+    msfConsoles.delete(id);
     const c = await msfGuard();
     await c.consoleDestroy(id);
-    msfConsoles.delete(id);
     return sendJson(res, 200, { ok: true });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
 
 // ─── Router principal ─────────────────────────────────────────────────────────
 
-function createServer() {
-  return http.createServer((req, res) => {
+function createServer(tlsOptions) {
+  const handler = (req, res) => {
     let url;
     try {
       url = new URL(req.url, 'http://localhost');
@@ -699,6 +840,7 @@ function createServer() {
     if (url.pathname === '/api/listener/start')  return handleListenerStart(req, res);
     if (url.pathname === '/api/listener/stop')   return handleListenerStop(req, res);
     if (url.pathname === '/api/listener/status') return handleListenerStatus(req, res);
+    if (url.pathname === '/api/listener/write')  return handleListenerWrite(req, res);
 
     const evMatch = url.pathname.match(/^\/api\/listener\/events\/(\d+)$/);
     if (evMatch) {
@@ -726,8 +868,12 @@ function createServer() {
     if (url.pathname === '/api/msf/console/read')    return handleMsfConsoleRead(req, res);
     if (url.pathname === '/api/msf/console/destroy') return handleMsfConsoleDestroy(req, res);
 
+    const consoleEvMatch = url.pathname.match(/^\/api\/msf\/console\/events\/(\d{1,10})$/);
+    if (consoleEvMatch) return handleMsfConsoleEvents(req, res, consoleEvMatch[1]);
+
     return serveStatic(req, res, url.pathname);
-  });
+  };
+  return tlsOptions ? https.createServer(tlsOptions, handler) : http.createServer(handler);
 }
 
-module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath, rateLimits, rateStrictLimits, RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS, MAX_LISTENERS };
+module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath, rateLimits, rateStrictLimits, RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS, MAX_LISTENERS, MAX_MSF_CONSOLES, MAX_SSE_CLIENTS, handleListenerWrite };

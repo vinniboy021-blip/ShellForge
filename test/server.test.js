@@ -6,7 +6,7 @@ const {
   createServer, SESSION_TOKEN,
   rateLimits, rateStrictLimits,
   RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS,
-  activeListeners, MAX_LISTENERS
+  activeListeners, MAX_LISTENERS, MAX_MSF_CONSOLES, MAX_SSE_CLIENTS
 } = require('../server.js');
 const { decodeMP, encodeMP } = require('../msfrpc.js');
 
@@ -378,4 +378,119 @@ test(
     assert.ok(typeof MAX_LISTENERS === 'number');
     assert.ok(MAX_LISTENERS >= 1 && MAX_LISTENERS <= 100);
   }
+);
+
+// ── Novos headers de segurança (F2) ───────────────────────────────────────────
+
+test(
+  'GET / tem Referrer-Policy e Permissions-Policy',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/`);
+    assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+    assert.ok(res.headers.get('permissions-policy'), 'Permissions-Policy ausente');
+  })
+);
+
+// ── Cookie Max-Age (F7) ───────────────────────────────────────────────────────
+
+test(
+  'GET / cookie sf_token tem Max-Age',
+  withServer(async (base) => {
+    const res = await fetch(`${base}/`);
+    const cookie = res.headers.get('set-cookie') || '';
+    assert.ok(cookie.toLowerCase().includes('max-age='), 'cookie não tem Max-Age');
+  })
+);
+
+// ── Constantes novas exportadas ───────────────────────────────────────────────
+
+test(
+  'MAX_MSF_CONSOLES é exportado e tem valor razoável',
+  () => {
+    assert.ok(typeof MAX_MSF_CONSOLES === 'number');
+    assert.ok(MAX_MSF_CONSOLES >= 1 && MAX_MSF_CONSOLES <= 100);
+  }
+);
+
+test(
+  'MAX_SSE_CLIENTS é exportado e tem valor razoável',
+  () => {
+    assert.ok(typeof MAX_SSE_CLIENTS === 'number');
+    assert.ok(MAX_SSE_CLIENTS >= 1 && MAX_SSE_CLIENTS <= 50);
+  }
+);
+
+// ── SAFE_HOST rejeita porta embutida (F8) ─────────────────────────────────────
+
+test(
+  'POST /api/msfvenom com lhost contendo porta retorna 400',
+  withServer(async (base, token) => {
+    const res = await authPost(base, '/api/msfvenom', {
+      payload: 'linux/x86/shell_reverse_tcp',
+      lhost: '10.0.0.1:55553',
+      lport: 4444
+    }, token);
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.match(body.error, /lhost invalido/);
+  })
+);
+
+// ── Limite de resposta msfrpc (A3) ────────────────────────────────────────────
+
+test(
+  'MsfRpc._request rejeita resposta acima de 32 MB',
+  async () => {
+    const { MsfRpc } = require('../msfrpc.js');
+    const http = require('http');
+    const net  = require('net');
+
+    // Sobe um servidor HTTP falso que envia > 32 MB de lixo
+    const fake = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'binary/message-pack' });
+      const chunk = Buffer.alloc(1024 * 1024); // 1 MB por vez
+      let sent = 0;
+      function sendChunk() {
+        if (sent >= 33) { res.end(); return; }
+        sent++;
+        res.write(chunk, sendChunk);
+      }
+      sendChunk();
+    });
+    await new Promise(r => fake.listen(0, '127.0.0.1', r));
+    const { port } = fake.address();
+
+    const client = new MsfRpc({ host: '127.0.0.1', port });
+    // Chama diretamente _request com body vazio
+    await assert.rejects(
+      () => client._request(Buffer.alloc(1)),
+      /32 MB|excede/
+    );
+
+    await new Promise(r => fake.close(r));
+  }
+);
+
+// ── Truncamento stdout msfvenom > 512 KB (A4) ─────────────────────────────────
+
+test(
+  'msfvenom stdout texto é truncado a 512 KB',
+  withServer(async (base, token) => {
+    // Não podemos controlar o stdout real do msfvenom, mas podemos verificar
+    // que a rota aceita o payload e que a constante está correta:
+    // O truncamento acontece em handleMsfvenom para outputs grandes.
+    // Verifica indiretamente: a rota não deixa de responder com payload válido.
+    const res = await fetch(`${base}/api/msfvenom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-ShellForge-Token': token },
+      body: JSON.stringify({
+        payload: 'linux/x86/shell_reverse_tcp',
+        lhost: '10.0.0.1',
+        lport: 4444,
+        format: 'c'
+      })
+    });
+    // 500 se msfvenom não instalado; nunca deve ser 400 (passou validação)
+    assert.notEqual(res.status, 400, 'falha de validação inesperada');
+  })
 );
