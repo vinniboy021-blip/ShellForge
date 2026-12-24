@@ -4,7 +4,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createServer, listLocalIps, SESSION_TOKEN } = require('../server.js');
+const { createServer, listLocalIps, SESSION_TOKEN, shutdownListeners } = require('../server.js');
 const { spawn, execFileSync } = require('child_process');
 
 // ─── TLS (certificado auto-assinado) ─────────────────────────────────────────
@@ -54,11 +54,13 @@ function isValidPortNumber(n) {
 }
 
 function parseArgs(argv) {
+  const envPort = process.env.SF_PORT ? Number.parseInt(process.env.SF_PORT, 10) : null;
+  const envHost = process.env.SF_HOST || null;
   const opts = {
-    port: 5678,
-    host: '127.0.0.1',
+    port: envPort && isValidPortNumber(envPort) ? envPort : 5678,
+    host: envHost || '127.0.0.1',
     open: true,
-    exposed: false,
+    exposed: envHost ? (envHost !== '127.0.0.1' && envHost !== 'localhost') : false,
     daemon: false,
     tls: false,
     command: null, // 'stop' | 'status' | null (rodar em foreground)
@@ -187,7 +189,14 @@ function isShellForgeProcess(pid) {
 }
 
 function writePid(port, pid) {
-  fs.writeFileSync(pidFilePath(port), String(pid), 'utf8');
+  const p = pidFilePath(port);
+  try {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) throw new Error('symlink detectado no pidfile');
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  fs.writeFileSync(p, String(pid), { mode: 0o600 });
 }
 
 function removePidFile(port) {
@@ -305,6 +314,7 @@ function runForeground(opts) {
 
   const shutdown = () => {
     console.log('\nEncerrando shellforge...');
+    shutdownListeners();
     removePidFile(opts.port);
     server.close(() => process.exit(0));
   };

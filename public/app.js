@@ -1158,12 +1158,15 @@
       return lines.join('\n') + '\n';
     }
 
+    function escHtml(s) {
+      return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    }
+
     function buildHtml() {
-      const md = buildMarkdown();
       const rows = history.map(e => {
         const d = new Date(e.ts);
         const t = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
-        return `<tr><td>${t}</td><td><code>${e.action}</code></td><td>${e.name}</td><td><code>${e.cmd.replace(/</g,'&lt;').replace(/>/g,'&gt;')}</code></td></tr>`;
+        return `<tr><td>${t}</td><td><code>${escHtml(e.action)}</code></td><td>${escHtml(e.name)}</td><td><code>${escHtml(e.cmd)}</code></td></tr>`;
       }).join('\n');
       return `<!DOCTYPE html>
 <html lang="pt">
@@ -1173,8 +1176,8 @@ table{border-collapse:collapse;width:100%}th,td{border:1px solid #444;padding:6p
 th{background:#333}code{color:#0f0}h1{color:#0f0}</style>
 </head><body>
 <h1>ShellForge — Relatório de Sessão</h1>
-<p><strong>Data:</strong> ${new Date().toISOString()}<br>
-<strong>LHOST:</strong> ${ip} &nbsp;<strong>LPORT:</strong> ${port} &nbsp;<strong>Shell:</strong> ${shell} &nbsp;<strong>Encoding:</strong> ${encoding}</p>
+<p><strong>Data:</strong> ${escHtml(new Date().toISOString())}<br>
+<strong>LHOST:</strong> ${escHtml(ip)} &nbsp;<strong>LPORT:</strong> ${escHtml(port)} &nbsp;<strong>Shell:</strong> ${escHtml(shell)} &nbsp;<strong>Encoding:</strong> ${escHtml(encoding)}</p>
 <hr>
 <h2>Payloads utilizados</h2>
 <table><thead><tr><th>Hora</th><th>Ação</th><th>Nome</th><th>Comando</th></tr></thead>
@@ -1295,7 +1298,8 @@ th{background:#333}code{color:#0f0}h1{color:#0f0}</style>
 
     const [history, setHistory] = useLS('shellforge.history', []);
 
-    const [data, setData] = useState(null);
+    const [data, setData] = useState(undefined);
+    const [loadError, setLoadError] = useState(false);
     const [search, setSearch] = useState('');
     const [activeOs, setOs] = useState(null);
     const [activeType, setType] = useState(null);
@@ -1310,7 +1314,7 @@ th{background:#333}code{color:#0f0}h1{color:#0f0}</style>
     }, [theme]);
 
     // carregar dados (cookie enviado automaticamente — sem token explícito necessário)
-    useEffect(() => { apiGet('/api/data').then(setData).catch(() => setData(null)); }, []);
+    useEffect(() => { apiGet('/api/data').then(setData).catch(() => setLoadError(true)); }, []);
 
     // atalhos de teclado
     useEffect(() => {
@@ -1322,11 +1326,9 @@ th{background:#333}code{color:#0f0}h1{color:#0f0}</style>
           const el = document.getElementById('search-input');
           if (el) el.focus();
         }
-        // Ctrl+K: foca o input do terminal interativo do listener
         if (ev.key === 'k' && ev.ctrlKey && !typing) {
-          ev.preventDefault();
           const el = document.getElementById('listener-cmd-input');
-          if (el) { el.focus(); el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+          if (el) { ev.preventDefault(); el.focus(); el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
         }
         if (ev.key === 'Escape' && document.activeElement && document.activeElement.id === 'search-input') {
           setSearch(''); document.activeElement.blur();
@@ -1349,7 +1351,7 @@ th{background:#333}code{color:#0f0}h1{color:#0f0}</style>
       }
     }
 
-    if (data === null) return html`<div class="terminal"><div class="body"><div class="hint u-danger">erro ao carregar dados — recarregue a página.</div></div></div>`;
+    if (loadError) return html`<div class="terminal"><div class="body"><div class="hint u-danger">erro ao carregar dados — recarregue a página.</div></div></div>`;
     if (!data) return html`<div class="terminal"><div class="body"><div class="hint">carregando...</div></div></div>`;
 
     const filtered = data.reverseShellCommands.filter(e => {

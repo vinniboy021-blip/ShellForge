@@ -34,4 +34,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD node -e "require('http').get('http://127.0.0.1:'+process.env.SF_PORT+'/api/ping', r => process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"
 
 ENTRYPOINT ["node", "bin/revshell-cli.js"]
-CMD ["--host", "0.0.0.0", "--no-open"]
+CMD ["--no-open"]

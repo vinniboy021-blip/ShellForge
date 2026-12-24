@@ -399,6 +399,7 @@ function handleListenerStatus(req, res) {
 function handleListenerWrite(req, res) {
   if (req.method !== 'POST') return sendMethodNotAllowed(res, 'POST');
   if (!checkToken(req)) return sendUnauthorized(res);
+  if (!checkStrictRateLimit(req)) return sendTooManyRequests(res);
   readBody(req).then((body) => {
     const port = parsePort(body.port);
     if (!port) return sendJson(res, 400, { error: 'porta invalida' });
@@ -720,6 +721,9 @@ function handleMsfConsoleEvents(req, res, id) {
   const con = msfConsoles.get(id);
   if (!con) return sendJson(res, 404, { error: 'console não encontrado' });
 
+  if (con.sseClients.length >= MAX_SSE_CLIENTS)
+    return sendJson(res, 429, { error: 'limite de clientes SSE atingido para este console' });
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache',
@@ -876,4 +880,14 @@ function createServer(tlsOptions) {
   return tlsOptions ? https.createServer(tlsOptions, handler) : http.createServer(handler);
 }
 
-module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath, rateLimits, rateStrictLimits, RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS, MAX_LISTENERS, MAX_MSF_CONSOLES, MAX_SSE_CLIENTS, handleListenerWrite };
+function shutdownListeners() {
+  for (const [port, entry] of activeListeners) {
+    clearTimeout(entry._timeoutId);
+    try { entry.proc.kill('SIGTERM'); } catch (_) {}
+    if (entry.logStream) { try { entry.logStream.end(); } catch (_) {} }
+    entry.clients.forEach(r => { try { r.end(); } catch (_) {} });
+  }
+  activeListeners.clear();
+}
+
+module.exports = { createServer, loadData, listLocalIps, activeListeners, parsePort, SESSION_TOKEN, listenerLogPath, rateLimits, rateStrictLimits, RATE_MAX, RATE_STRICT_MAX, RATE_STRICT_WINDOW_MS, MAX_LISTENERS, MAX_MSF_CONSOLES, MAX_SSE_CLIENTS, handleListenerWrite, shutdownListeners };
