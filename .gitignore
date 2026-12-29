@@ -19,3 +19,6 @@ Thumbs.db
 # Cobertura de testes
 coverage/
 .nyc_output/
+
+# Ambiente
+.env

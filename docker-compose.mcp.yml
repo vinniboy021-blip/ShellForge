@@ -1,0 +1,39 @@
+services:
+  shellforge:
+    build: .
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      - SF_PORT=5678
+      - SF_HOST=0.0.0.0
+    restart: unless-stopped
+    networks:
+      - pentest
+
+  kali-mcp:
+    image: k3nn3dy/kali-mcp-server:latest
+    build:
+      context: ./tools/mcp/kali-mcp
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:8000:8000"
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    restart: unless-stopped
+    networks:
+      - pentest
+
+  msfrpcd:
+    image: metasploitframework/metasploit-framework:latest
+    command: >
+      msfrpcd -P ${MSF_PASSWORD:-shellforge} -S -a 0.0.0.0 -p 55553
+    ports:
+      - "127.0.0.1:55553:55553"
+    restart: unless-stopped
+    networks:
+      - pentest
+
+networks:
+  pentest:
+    driver: bridge

@@ -1,0 +1,7 @@
+# Repositórios clonados pelo setup.sh
+burp-mcp-server/
+kali-mcp/
+MetasploitMCP/
+
+# JARs compilados
+*.jar

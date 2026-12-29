@@ -41,6 +41,7 @@
 | **Relatório** | Exporta sessão como Markdown ou HTML para evidência de pentest |
 | **Zero deps** | Nenhum `npm install` necessário — roda direto com Node.js |
 | **Segurança** | Cookie HttpOnly, CSP strict, rate limiting, spawn sem shell |
+| **MCP Servers** | Integração com Semgrep, Burp Suite, Kali Linux e Metasploit via MCP |
 
 ---
 
@@ -78,6 +79,7 @@ docker run --rm -p 127.0.0.1:5678:5678 shellforge
 - [Interface Web](#interface-web)
 - [API REST](#api-rest)
 - [Metasploit RPC — Configuração](#metasploit-rpc--configuração)
+- [Integração MCP](#integração-mcp)
 - [Arquitetura](#arquitetura)
 - [Testes](#testes)
 - [Segurança](#segurança)
@@ -389,6 +391,122 @@ O ShellForge aceita certificados auto-assinados quando o host é `127.0.0.1`,
 
 ---
 
+## Integração MCP
+
+O ShellForge inclui configuração pronta para 4 MCP (Model Context Protocol) servers
+que conectam agentes de IA (Claude Code, Claude Desktop, VS Code Copilot) a ferramentas
+de segurança ofensiva. Isso permite que um agente execute scans, análise de
+vulnerabilidades e exploits diretamente durante uma sessão de pentest.
+
+### MCP Servers incluídos
+
+| Server | Descrição | Transporte |
+|---|---|---|
+| **[Semgrep](https://github.com/semgrep/mcp)** | Scan estático de código, busca de vulnerabilidades, integração com plataforma Semgrep | stdio |
+| **[Burp Suite](https://github.com/PortSwigger/mcp-server)** | Proxy de segurança web, scanner DAST, análise de requisições HTTP | stdio → SSE |
+| **[Kali Linux](https://github.com/k3nn3dy-ai/kali-mcp)** | 35+ ferramentas de pentest (nmap, sqlmap, hydra, nikto, gobuster...) em container Docker | SSE |
+| **[Metasploit](https://github.com/GH05TCREW/MetasploitMCP)** | Exploits, payloads, sessões, módulos auxiliares e pós-exploração via msfrpcd | stdio |
+
+### Setup rápido
+
+```bash
+# Instala todos os MCP servers
+./tools/mcp/setup.sh
+
+# Ou individualmente
+./tools/mcp/setup.sh --semgrep
+./tools/mcp/setup.sh --kali
+./tools/mcp/setup.sh --metasploit
+./tools/mcp/setup.sh --burp
+```
+
+### Configuração
+
+O arquivo [`.mcp.json`](.mcp.json) na raiz do projeto configura todos os servers
+para Claude Code e editores compatíveis. Copie `.env.example` para `.env` e
+preencha os tokens/senhas:
+
+```bash
+cp .env.example .env
+# Edite .env com suas credenciais
+```
+
+### Docker Compose (stack completa)
+
+Levanta ShellForge + Kali MCP + msfrpcd em uma rede Docker compartilhada:
+
+```bash
+docker compose -f docker-compose.mcp.yml up -d
+```
+
+| Serviço | Porta | Descrição |
+|---|---|---|
+| `shellforge` | 5678 | Interface web do ShellForge |
+| `kali-mcp` | 8000 | Kali MCP Server (SSE) |
+| `msfrpcd` | 55553 | Metasploit RPC daemon |
+
+### Ferramentas expostas por server
+
+<details>
+<summary><strong>Semgrep MCP</strong></summary>
+
+| Ferramenta | Descrição |
+|---|---|
+| `security_check` | Scan de código por vulnerabilidades |
+| `semgrep_scan` | Scan com config string customizada |
+| `semgrep_scan_with_custom_rule` | Scan com regra YAML customizada |
+| `get_abstract_syntax_tree` | AST do código analisado |
+| `semgrep_findings` | Findings da plataforma Semgrep AppSec |
+| `supported_languages` | Linguagens suportadas |
+
+Requer: `uv` ou `pipx`. Token opcional: `SEMGREP_APP_TOKEN`.
+</details>
+
+<details>
+<summary><strong>Burp Suite MCP</strong></summary>
+
+Conecta ao Burp Suite Professional via proxy SSE (`http://127.0.0.1:9876`).
+As ferramentas são derivadas automaticamente dos módulos do Burp — scanner,
+proxy, repeater, intruder, etc.
+
+Requer: Java, Burp Suite Professional com extensão MCP carregada.
+</details>
+
+<details>
+<summary><strong>Kali MCP</strong></summary>
+
+| Categoria | Ferramentas |
+|---|---|
+| Recon | `port_scan`, `dns_enum`, `network_discovery`, `subdomain_enum`, `recon_auto` |
+| Web | `vulnerability_scan`, `web_enumeration`, `web_audit`, `spider_website`, `ssl_analysis` |
+| Exploit | `hydra_attack`, `payload_generate`, `reverse_shell`, `exploit_search` |
+| Análise | `encode_decode`, `hash_identify`, `parse_nmap`, `create_report` |
+| Sessões | `session_create`, `session_list`, `session_switch`, `session_history` |
+
+Requer: Docker. Roda em container Kali Linux com 50+ ferramentas pré-instaladas.
+</details>
+
+<details>
+<summary><strong>Metasploit MCP</strong></summary>
+
+| Ferramenta | Descrição |
+|---|---|
+| `list_exploits` | Lista exploits com filtro por plataforma/arquitetura |
+| `list_payloads` | Lista payloads disponíveis |
+| `run_exploit` | Executa um exploit |
+| `run_auxiliary_module` | Executa módulo auxiliar |
+| `run_post_module` | Executa módulo pós-exploração |
+| `generate_payload` | Gera payload e salva localmente |
+| `list_active_sessions` | Lista sessões abertas |
+| `send_session_command` | Envia comando a uma sessão |
+| `start_listener` | Inicia handler/listener |
+| `stop_job` | Encerra job |
+
+Requer: Python (uv/pip), msfrpcd rodando. Variável: `MSF_PASSWORD`.
+</details>
+
+---
+
 ## Arquitetura
 
 ```
@@ -404,7 +522,13 @@ ShellForge/
 │   ├── style.css            # Tema terminal verde + claro + alto contraste
 │   ├── theme-preload.js     # Aplica tema salvo antes do 1º paint
 │   └── vendor/              # Preact 10 + hooks + htm (bundled, sem CDN)
+├── tools/mcp/
+│   ├── setup.sh             # Script de instalação dos MCP servers
+│   └── .gitignore           # Ignora repos clonados e JARs compilados
 ├── test/                    # 115 testes (node --test nativo)
+├── .mcp.json                # Config MCP para Claude Code/Desktop
+├── .env.example             # Template de variáveis de ambiente
+├── docker-compose.mcp.yml   # Stack completa: ShellForge + Kali + msfrpcd
 ├── Dockerfile               # Node 22-slim, nc, socat, openssl, non-root
 ├── .github/workflows/ci.yml # CI: Node 20 + 22
 └── LICENSE                  # MIT

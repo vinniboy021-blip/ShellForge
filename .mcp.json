@@ -1,0 +1,38 @@
+{
+  "mcpServers": {
+    "semgrep": {
+      "command": "uvx",
+      "args": ["semgrep-mcp"],
+      "env": {
+        "SEMGREP_APP_TOKEN": "${SEMGREP_APP_TOKEN}"
+      }
+    },
+    "burp": {
+      "command": "java",
+      "args": [
+        "-jar",
+        "./tools/mcp/burp-mcp-proxy.jar",
+        "--sse-url",
+        "http://127.0.0.1:9876"
+      ]
+    },
+    "kali": {
+      "transport": "sse",
+      "url": "http://localhost:8000/sse"
+    },
+    "metasploit": {
+      "command": "uv",
+      "args": [
+        "--directory", "./tools/mcp/MetasploitMCP",
+        "run", "MetasploitMCP.py",
+        "--transport", "stdio"
+      ],
+      "env": {
+        "MSF_PASSWORD": "${MSF_PASSWORD}",
+        "MSF_SERVER": "${MSF_SERVER:-127.0.0.1}",
+        "MSF_PORT": "${MSF_PORT:-55553}",
+        "MSF_SSL": "${MSF_SSL:-false}"
+      }
+    }
+  }
+}
