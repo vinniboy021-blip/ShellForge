@@ -121,7 +121,8 @@ Opcoes:
 
 Por padrao o servidor so escuta em 127.0.0.1 (localhost). Use --expose
 apenas se souber que mais ninguem na rede do engajamento pode acessar a
-porta, pois a interface nao tem autenticacao.
+porta. A interface usa token de sessao, mas ele e transmitido em texto
+claro sem TLS — prefira --tls junto com --expose.
 
 Exemplos:
   shellforge --port 8080

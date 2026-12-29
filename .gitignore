@@ -1,3 +1,21 @@
 node_modules/
+
+# Logs e pidfiles gerados pelo servidor
 *.log
 *.pid
+
+# Certificados TLS gerados localmente
+*.pem
+
+# Editores e OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Cobertura de testes
+coverage/
+.nyc_output/

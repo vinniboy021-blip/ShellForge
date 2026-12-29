@@ -752,7 +752,7 @@ function handleMsfConsoleCreate(req, res) {
     return sendJson(res, 429, { error: `limite de ${MAX_MSF_CONSOLES} consoles MSF atingido` });
   msfGuard().then(async (c) => {
     const id = await c.consoleCreate();
-    msfConsoles.set(id, { id, clients: [], sseClients: [], _pollTimer: null, lastActivityAt: Date.now() });
+    msfConsoles.set(id, { id, sseClients: [], _pollTimer: null, lastActivityAt: Date.now() });
     return sendJson(res, 200, { id });
   }).catch((e) => sendJson(res, 500, { error: e.message }));
 }
