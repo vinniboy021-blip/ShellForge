@@ -511,3 +511,48 @@ a { color: #6fb8ff; }
   margin-left: 8px;
   opacity: .85;
 }
+
+/* ── Smooth scroll ───────────────────────────────────────────────────── */
+html { scroll-behavior: smooth; }
+
+/* ── Selection color ─────────────────────────────────────────────────── */
+::selection { background: var(--accent-dim); color: var(--bg); }
+
+/* ── Scrollbar styling ───────────────────────────────────────────────── */
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--accent-dim); }
+
+/* ── Focus visible ───────────────────────────────────────────────────── */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ── Smooth transitions ──────────────────────────────────────────────── */
+tbody tr { transition: background .15s ease; }
+.copy-btn { transition: all .15s ease; }
+.panel { transition: border-color .2s ease; }
+.panel:hover { border-color: var(--accent-dim); }
+
+/* ── Stats badge ─────────────────────────────────────────────────────── */
+.stats-badge {
+  display: inline-block;
+  font-size: 10px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(57,255,106,0.08);
+  color: var(--accent);
+  border: 1px solid var(--border);
+  margin-left: 8px;
+}
+
+/* ── Keyboard shortcut hint ──────────────────────────────────────────── */
+.kbd {
+  display: inline-block;
+  font-size: 10px;
+  font-family: var(--mono);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: var(--fg-dim);
+}

@@ -11,7 +11,7 @@
   <a href="https://github.com/vinniboy021-blip/ShellForge/actions/workflows/ci.yml"><img src="https://github.com/vinniboy021-blip/ShellForge/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen" alt="Node >= 18">
   <img src="https://img.shields.io/badge/dependencies-0-blue" alt="Zero dependencies">
-  <img src="https://img.shields.io/badge/tests-115-green" alt="115 tests">
+  <img src="https://img.shields.io/badge/tests-115_passing-green" alt="115 tests">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-yellow" alt="MIT License"></a>
 </p>
 
@@ -33,11 +33,16 @@
 
 | | Funcionalidade |
 |---|---|
-| **Payloads** | 50+ reverse/bind shells com preenchimento automático de LHOST/LPORT/SHELL |
+| **175+ Payloads** | Reverse/bind shells em 20+ linguagens (Bash, Python, PHP, PowerShell, Go, Rust, Nim, Kotlin, Deno…) com preenchimento automático |
+| **Encoding/Ofuscação** | Base64, URL, Double-URL, Hex, Unicode escape, XOR, PowerShell EncodedCommand, randomização de variáveis |
 | **Listener automático** | Inicia nc/ncat/socat/pwncat via API com output em tempo real (SSE) e input interativo |
 | **MSFVenom** | Gera payloads binários e texto via API — download direto pelo browser |
 | **Metasploit RPC** | Sessões, console interativo, módulos e jobs — tudo na interface web |
 | **Upgrade de shell** | One-liners para pty, stty, SUID, LinPEAS prontos para copiar |
+| **File Transfer** | 15 técnicas de transferência de arquivos (wget, curl, certutil, bitsadmin, SMB, base64…) |
+| **Persistência** | 10 técnicas com filtro por OS (crontab, systemd, registry, scheduled tasks, SSH keys…) |
+| **Pivoting** | 15 comandos de port forwarding e pivoting (SSH, Chisel, Ligolo-ng, socat, proxychains…) |
+| **Webshells** | PHP, JSP e ASPX webshells prontos para deploy |
 | **Relatório** | Exporta sessão como Markdown ou HTML para evidência de pentest |
 | **Zero deps** | Nenhum `npm install` necessário — roda direto com Node.js |
 | **Segurança** | Cookie HttpOnly, CSP strict, rate limiting, spawn sem shell |

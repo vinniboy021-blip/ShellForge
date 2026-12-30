@@ -94,9 +94,40 @@
         return utf16leBase64(text);
       case 'url':
         return encodeURIComponent(text);
+      case 'hex': {
+        const bytes = typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(text)
+          : Buffer.from(text, 'utf8');
+        return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+      }
+      case 'double-url':
+        return encodeURIComponent(encodeURIComponent(text));
+      case 'unicode':
+        return Array.from(text).map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+      case 'xor': {
+        // XOR with key 0x41 — simple obfuscation
+        const bytes = typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(text)
+          : Buffer.from(text, 'utf8');
+        return Array.from(bytes).map(b => (b ^ 0x41).toString(16).padStart(2, '0')).join('');
+      }
       default:
         return text;
     }
+  }
+
+  function randomizeVarNames(cmd) {
+    const vars = new Set();
+    const re = /\$([a-zA-Z_]\w{0,20})\b/g;
+    let m;
+    while ((m = re.exec(cmd)) !== null) vars.add(m[1]);
+    let result = cmd;
+    for (const v of vars) {
+      const rand = '$' + String.fromCharCode(97 + Math.floor(Math.random() * 26)) +
+        Math.random().toString(36).substring(2, 6);
+      result = result.split('$' + v).join(rand);
+    }
+    return result;
   }
 
   function utf16leBase64(text) {
@@ -143,6 +174,7 @@
     isValidIp,
     isValidPort,
     encodePayload,
+    randomizeVarNames,
     suggestListenerIndex
   };
 });
